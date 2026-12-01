@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace microgravity::json {
@@ -28,6 +29,8 @@ std::expected<std::optional<std::int64_t>, std::string> jsonIntMember(std::strin
 std::expected<std::optional<std::uint64_t>, std::string> jsonUnsignedMember(std::string_view object,
                                                                             std::string_view key);
 std::expected<std::vector<std::string_view>, std::string> jsonArrayElements(std::string_view array);
+std::expected<std::vector<std::pair<std::string, std::string_view>>, std::string> jsonObjectMembers(
+    std::string_view object);
 void appendJsonString(std::string& json, std::string_view value);
 
 std::expected<std::string_view, std::string> scalarMember(std::string_view object, std::string_view name);

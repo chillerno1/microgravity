@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "acp-client.h"
+#include "codemode.h"
 #include "conversation.h"
 #include "edit.h"
 #include "event-emitter.h"
@@ -86,6 +87,11 @@ struct GravityApiConfig {
     std::string auth_method;
     // Optional AGENTS.md text sent via _meta.antigravity.systemPrompt.append.
     std::string system_prompt_append;
+    // Built-in Code Mode MCP batch executor policy (soft, strict, or off).
+    CodeMode code_mode = CodeMode::Soft;
+    // Absolute path to the microgravity binary used to launch `mcp-codemode`.
+    // Empty resolves the running executable automatically.
+    std::string code_mode_command;
     std::optional<std::string> resume_session_id;
     std::optional<std::filesystem::path> resume_conversation;
     bool auto_approve_permissions = false;
@@ -102,6 +108,7 @@ struct GravityApiStatus {
     std::string model_label;
     std::string reasoning_effort;
     std::string mode;
+    CodeMode code_mode = CodeMode::Soft;
     std::size_t saved_turns = 0;
     std::size_t context_tokens = 0;
     std::size_t context_limit_tokens = 0;

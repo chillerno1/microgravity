@@ -27,6 +27,7 @@ flowchart TB
     subgraph core["ACP core"]
         api["api.cpp — GravityApi<br/>session lifecycle, updates, permissions"]
         acp["acp-client.cpp — AcpClient<br/>POSIX subprocess & JSON-RPC 2.0 stdio"]
+        codemode["codemode.cpp<br/>self-hosted MCP batch executor & staging"]
         events["event-emitter.cpp"]
         conversation["conversation.cpp<br/>local JSONL mirror"]
         items["response-item.cpp"]
@@ -37,13 +38,29 @@ flowchart TB
         render["markdown · styled-text<br/>shell-highlight · termbox"]
     end
 
-    main --> ui & api & conversation & slash
+    main --> ui & api & codemode & conversation & slash
     ui --> api & render & slash
-    slash --> api
-    api --> acp & events & conversation & items & edit & json
+    slash --> api & codemode
+    api --> acp & codemode & events & conversation & items & edit & json
+    codemode --> edit & json
     acp --> json
     conversation & items --> json
 ```
+
+## Self-Hosted Code Mode MCP
+
+When Code Mode is active (`soft` or `strict`), `GravityApi` passes the running
+`microgravity` binary itself (`selfExecutablePath()`) in ACP `session/new`,
+`session/resume`, and `session/load`'s `mcpServers` array as a stdio server:
+`microgravity mcp-codemode --cwd <workspace> [--add-dir ...]`.
+
+- Zero external runtimes (no Node, Bun, or Python) and zero extra binaries.
+- `codemode.cpp` exposes one eager `execute` tool over stdio JSON-RPC 2.0
+  implementing `read`, `edit`, `write`, `rm`, `glob`, `grep` (POSIX `<regex.h>`),
+  and `shell` (POSIX process-group timeout), with an in-memory staging overlay
+  and transactional rollback on failure.
+- `api.cpp` and `ui.cpp` recognize Code Mode tool calls to summarize batch ops
+  in permission prompts and render compact collapsible `Execute` trees in the TUI.
 
 ## Process and Thread Model
 

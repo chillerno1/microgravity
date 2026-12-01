@@ -39,3 +39,4 @@ drive the real termbox2 frontend inside a Ruby PTY.
 | `010-invisible-paste.sh` | Invisible/zero-width paste sanitization and atomic placeholder deletion |
 | `011-slash-commands.sh` | `/status`, `/effort`, `/model`, `/new`, `/quit`, and persisted model resume |
 | `012-serve.sh` | JSON-lines `serve` protocol, permission bridge, edit hunks, and `interrupt` + resume |
+| `013-codemode.sh` | Built-in `mcp-codemode` stdio MCP server (`blobs`, atomic staging & rollback, `glob`/`grep`/`as`/`files_from` pipelines, workspace & symlink confinement, shell timeouts), ACP end-to-end injection, `soft`/`strict`/`off` modes, and TUI `Execute` tree rendering |

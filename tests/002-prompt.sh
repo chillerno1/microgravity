@@ -37,7 +37,7 @@ printf 'Override instructions take priority.\n' > "$inst_mock_dir/expected-instr
 
 expect_process "T2.4: AGENTS.override.md is passed via ACP systemPrompt.append" 0 \
     run_with_mock system-prompt-append env MICROGRAVITY_HOME="$inst_home" \
-        PATH="$TEST_BIN_DIR:$PATH" microgravity "Check instructions" <<'STDOUT' 3<<'STDERR'
+        PATH="$TEST_BIN_DIR:$PATH" microgravity --no-codemode "Check instructions" <<'STDOUT' 3<<'STDERR'
 Instructions received
 STDOUT
 STDERR

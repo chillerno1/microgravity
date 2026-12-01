@@ -3,6 +3,7 @@
 
 require "json"
 require "fileutils"
+require "open3"
 
 abort "usage: mock-acp-agent.rb SCENARIO MOCK_DIR" unless ARGV.length == 2
 
@@ -25,6 +26,7 @@ $prompt_count = 0
 $cancelled_sessions = {}
 $pending_client_responses = {}
 $next_server_req_id = 100
+$session_mcp_servers = []
 $errors = []
 
 def record_error(msg)
@@ -378,6 +380,132 @@ def handle_prompt(id, params)
     send_session_update(session_id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Edited edit-target.txt" } })
     send_result(id, { stopReason: "end_turn" })
 
+  when "codemode-e2e"
+    cm = $session_mcp_servers.find { |s| s["name"] == "codemode" }
+    if cm.nil?
+      record_error("codemode-e2e: missing codemode entry in mcpServers: #{$session_mcp_servers.inspect}")
+      send_result(id, { stopReason: "end_turn" })
+      return
+    end
+    batch_args = {
+      blobs: {
+        old_line: "status = \"old\"\n",
+        new_line: "status = \"new\"\n",
+        created: "hello from codemode\n",
+      },
+      ops: [
+        { op: "rm", path: "legacy.txt" },
+        { op: "edit", path: "config.txt", old_blob: "old_line", new_blob: "new_line" },
+        { op: "write", path: "nested/out.txt", content_blob: "created" },
+        { op: "shell", command: "cat config.txt nested/out.txt" },
+      ],
+    }
+    send_session_update(session_id, {
+      sessionUpdate: "tool_call",
+      toolCallId: "call_cm_1",
+      title: "Running mcp_codemode_execute",
+      kind: "other",
+      status: "in_progress",
+      rawInput: batch_args,
+      _meta: { is_mcp_tool_call: true },
+    })
+
+    mcp_out = ""
+    mcp_ok = false
+    Open3.popen2(cm["command"], *(cm["args"] || [])) do |stdin, stdout, wait_thr|
+      stdin.puts(JSON.generate({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "mock-acp", version: "1.0" } },
+      }))
+      init_resp = JSON.parse(stdout.gets || "{}")
+      record_error("MCP initialize failed: #{init_resp.inspect}") unless init_resp.dig("result", "capabilities", "tools")
+
+      stdin.puts(JSON.generate({ jsonrpc: "2.0", method: "notifications/initialized" }))
+      stdin.puts(JSON.generate({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }))
+      list_resp = JSON.parse(stdout.gets || "{}")
+      tools = list_resp.dig("result", "tools") || []
+      record_error("MCP tools/list missing execute: #{tools.inspect}") unless tools.any? { |t| t["name"] == "execute" }
+
+      stdin.puts(JSON.generate({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "execute", arguments: batch_args },
+      }))
+      call_resp = JSON.parse(stdout.gets || "{}")
+      mcp_out = call_resp.dig("result", "content", 0, "text").to_s
+      mcp_ok = call_resp.dig("result", "isError") == false
+      stdin.close
+      wait_thr.value
+    end
+
+    send_session_update(session_id, {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call_cm_1",
+      status: mcp_ok ? "completed" : "failed",
+      content: [{ type: "content", content: { type: "text", text: mcp_out } }],
+      _meta: { is_mcp_tool_call: true },
+    })
+    send_session_update(session_id, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: mcp_ok ? "Code Mode batch succeeded" : "Code Mode batch failed" },
+    })
+    send_result(id, { stopReason: "end_turn" })
+
+  when "codemode-ui"
+    batch_args = {
+      ops: [
+        { op: "rm", path: "old.ts" },
+        { op: "edit", path: "app.ts", old: "a", new: "b" },
+        { op: "shell", command: "make test" },
+      ],
+    }
+    resp = call_client("session/request_permission", {
+      sessionId: session_id,
+      toolCall: {
+        toolCallId: "call_cm_perm",
+        title: "Run mcp_codemode_execute?",
+        kind: "other",
+        rawInput: batch_args,
+      },
+      options: [
+        { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+        { optionId: "reject-once", name: "Deny", kind: "reject_once" },
+      ],
+    })
+    chosen = resp.dig("result", "outcome", "optionId")
+    record_error("codemode-ui expected allow-once, got #{resp.inspect}") unless chosen == "allow-once"
+    send_session_update(session_id, {
+      sessionUpdate: "tool_call",
+      toolCallId: "call_cm_perm",
+      title: "Running mcp_codemode_execute",
+      kind: "other",
+      status: "in_progress",
+      rawInput: batch_args,
+    })
+    trace_text = "✓ rm old.ts\n✓ edit app.ts (+2 -1)\n✓ shell [make test] (exit 0, 12ms)\n\n--- shell [make test] ---\n42 tests passed\ndetail line two"
+    send_session_update(session_id, {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call_cm_perm",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: trace_text } }],
+    })
+    send_session_update(session_id, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Batch complete" },
+    })
+    send_result(id, { stopReason: "end_turn" })
+    File.write(File.join(MOCK_DIR, "done.txt"), "ok\n")
+
+  when "codemode-soft", "codemode-strict", "codemode-off"
+    send_session_update(session_id, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Mode checked: #{SCENARIO}" },
+    })
+    send_result(id, { stopReason: "end_turn" })
+
   when "crash"
     STDERR.puts("mock-acp-agent: simulated crash")
     exit 1
@@ -458,10 +586,33 @@ STDIN.each_line do |raw|
       send_error(id, -32000, "Authentication required")
       next
     end
+    $session_mcp_servers = params["mcpServers"] || []
     if SCENARIO == "system-prompt-append"
       appended = params.dig("_meta", "antigravity", "systemPrompt", "append")
       expected = File.read(File.join(MOCK_DIR, "expected-instructions.txt"))
       record_error("systemPrompt.append mismatch: got #{appended.inspect}, expected #{expected.inspect}") unless appended == expected
+    elsif SCENARIO == "codemode-soft"
+      cm = $session_mcp_servers.find { |s| s["name"] == "codemode" }
+      record_error("codemode-soft missing codemode mcpServer") if cm.nil?
+      appended = params.dig("_meta", "antigravity", "systemPrompt", "append").to_s
+      record_error("codemode-soft missing Code Mode instructions") unless appended.include?("Code Mode is enabled")
+      record_error("codemode-soft missing AGENTS.override.md text") unless appended.include?("Override rule.")
+      disabled = params.dig("_meta", "antigravity", "disabledTools")
+      record_error("codemode-soft should not disable tools: #{disabled.inspect}") unless disabled.nil?
+    elsif SCENARIO == "codemode-strict"
+      cm = $session_mcp_servers.find { |s| s["name"] == "codemode" }
+      record_error("codemode-strict missing codemode mcpServer") if cm.nil?
+      appended = params.dig("_meta", "antigravity", "systemPrompt", "append").to_s
+      record_error("codemode-strict missing strict instructions") unless appended.include?("Code Mode (strict)")
+      disabled = params.dig("_meta", "antigravity", "disabledTools")
+      expected_disabled = %w[edit_file write_file run_command]
+      record_error("codemode-strict disabledTools mismatch: #{disabled.inspect}") unless disabled == expected_disabled
+    elsif SCENARIO == "codemode-off"
+      record_error("codemode-off should send empty mcpServers, got #{$session_mcp_servers.inspect}") unless $session_mcp_servers.empty?
+      appended = params.dig("_meta", "antigravity", "systemPrompt", "append").to_s
+      record_error("codemode-off should not include Code Mode instructions: #{appended.inspect}") if appended.include?("Code Mode")
+      disabled = params.dig("_meta", "antigravity", "disabledTools")
+      record_error("codemode-off should not disable tools: #{disabled.inspect}") unless disabled.nil?
     end
     $session_counter += 1
     $active_session_id = "11111111-2222-4333-8444-55555555555#{$session_counter}"

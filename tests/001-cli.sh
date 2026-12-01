@@ -10,6 +10,7 @@ Usage:
   microgravity show ID
   microgravity [OPTIONS] resume ID [PROMPT]
   microgravity [OPTIONS] serve [resume ID]
+  microgravity mcp-codemode [--cwd DIR] [--add-dir DIR]
   microgravity [OPTIONS]
   microgravity [OPTIONS] PROMPT
 
@@ -17,6 +18,8 @@ Options:
   --model MODEL                  Select the Antigravity model
   --effort EFFORT                Select the thinking level
   --mode MODE                    Select the execution mode
+  --codemode MODE                Built-in Code Mode batch MCP (soft, strict, off)
+  --no-codemode                  Disable built-in Code Mode (same as --codemode off)
   --yolo                         Auto-approve tool permission requests
   --dangerously-skip-permissions Forward --dangerously-skip-permissions to agy acp
   --sandbox                      Run agy acp with terminal sandbox enabled
@@ -27,6 +30,7 @@ Options:
 
 Effort values: none, minimal, low, medium, high, xhigh, max
   MICROGRAVITY_EFFORT selects the effort when --effort is absent.
+  MICROGRAVITY_CODEMODE selects Code Mode (soft, strict, off; default soft).
 STDOUT
 STDERR
 
@@ -40,6 +44,7 @@ Usage:
   microgravity show ID
   microgravity [OPTIONS] resume ID [PROMPT]
   microgravity [OPTIONS] serve [resume ID]
+  microgravity mcp-codemode [--cwd DIR] [--add-dir DIR]
   microgravity [OPTIONS]
   microgravity [OPTIONS] PROMPT
 
@@ -47,6 +52,8 @@ Options:
   --model MODEL                  Select the Antigravity model
   --effort EFFORT                Select the thinking level
   --mode MODE                    Select the execution mode
+  --codemode MODE                Built-in Code Mode batch MCP (soft, strict, off)
+  --no-codemode                  Disable built-in Code Mode (same as --codemode off)
   --yolo                         Auto-approve tool permission requests
   --dangerously-skip-permissions Forward --dangerously-skip-permissions to agy acp
   --sandbox                      Run agy acp with terminal sandbox enabled
@@ -57,6 +64,7 @@ Options:
 
 Effort values: none, minimal, low, medium, high, xhigh, max
   MICROGRAVITY_EFFORT selects the effort when --effort is absent.
+  MICROGRAVITY_CODEMODE selects Code Mode (soft, strict, off; default soft).
 STDOUT
 --model requires a model name
 STDERR
@@ -71,6 +79,7 @@ Usage:
   microgravity show ID
   microgravity [OPTIONS] resume ID [PROMPT]
   microgravity [OPTIONS] serve [resume ID]
+  microgravity mcp-codemode [--cwd DIR] [--add-dir DIR]
   microgravity [OPTIONS]
   microgravity [OPTIONS] PROMPT
 
@@ -78,6 +87,8 @@ Options:
   --model MODEL                  Select the Antigravity model
   --effort EFFORT                Select the thinking level
   --mode MODE                    Select the execution mode
+  --codemode MODE                Built-in Code Mode batch MCP (soft, strict, off)
+  --no-codemode                  Disable built-in Code Mode (same as --codemode off)
   --yolo                         Auto-approve tool permission requests
   --dangerously-skip-permissions Forward --dangerously-skip-permissions to agy acp
   --sandbox                      Run agy acp with terminal sandbox enabled
@@ -88,6 +99,7 @@ Options:
 
 Effort values: none, minimal, low, medium, high, xhigh, max
   MICROGRAVITY_EFFORT selects the effort when --effort is absent.
+  MICROGRAVITY_CODEMODE selects Code Mode (soft, strict, off; default soft).
 STDOUT
 --model requires a model name
 STDERR
@@ -102,6 +114,7 @@ Usage:
   microgravity show ID
   microgravity [OPTIONS] resume ID [PROMPT]
   microgravity [OPTIONS] serve [resume ID]
+  microgravity mcp-codemode [--cwd DIR] [--add-dir DIR]
   microgravity [OPTIONS]
   microgravity [OPTIONS] PROMPT
 
@@ -109,6 +122,8 @@ Options:
   --model MODEL                  Select the Antigravity model
   --effort EFFORT                Select the thinking level
   --mode MODE                    Select the execution mode
+  --codemode MODE                Built-in Code Mode batch MCP (soft, strict, off)
+  --no-codemode                  Disable built-in Code Mode (same as --codemode off)
   --yolo                         Auto-approve tool permission requests
   --dangerously-skip-permissions Forward --dangerously-skip-permissions to agy acp
   --sandbox                      Run agy acp with terminal sandbox enabled
@@ -119,6 +134,7 @@ Options:
 
 Effort values: none, minimal, low, medium, high, xhigh, max
   MICROGRAVITY_EFFORT selects the effort when --effort is absent.
+  MICROGRAVITY_CODEMODE selects Code Mode (soft, strict, off; default soft).
 STDOUT
 --effort: unsupported reasoning effort 'turbo' (expected one of: none, minimal, low, medium, high, xhigh, max)
 STDERR
@@ -154,4 +170,39 @@ expect_process "T1.8: list --remote queries ACP session/list" 0 \
 agy-sess-001	2026-12-01T00:00:00Z	/tmp/proj-a	Fix parser
 agy-sess-002	2026-12-01T01:00:00Z	/tmp/proj-b	Add tests
 STDOUT
+STDERR
+
+expect_process "T1.9: --codemode rejects an unknown value" 1 \
+    env PATH="$TEST_BIN_DIR:$PATH" microgravity --codemode=bogus hello <<'STDOUT' 3<<'STDERR'
+Usage:
+  microgravity login
+  microgravity logout
+  microgravity models
+  microgravity list [--remote]
+  microgravity show ID
+  microgravity [OPTIONS] resume ID [PROMPT]
+  microgravity [OPTIONS] serve [resume ID]
+  microgravity mcp-codemode [--cwd DIR] [--add-dir DIR]
+  microgravity [OPTIONS]
+  microgravity [OPTIONS] PROMPT
+
+Options:
+  --model MODEL                  Select the Antigravity model
+  --effort EFFORT                Select the thinking level
+  --mode MODE                    Select the execution mode
+  --codemode MODE                Built-in Code Mode batch MCP (soft, strict, off)
+  --no-codemode                  Disable built-in Code Mode (same as --codemode off)
+  --yolo                         Auto-approve tool permission requests
+  --dangerously-skip-permissions Forward --dangerously-skip-permissions to agy acp
+  --sandbox                      Run agy acp with terminal sandbox enabled
+  --add-dir DIR                  Add an extra workspace directory (repeatable)
+  --agent NAME                   Select the Antigravity agent profile
+  --auth-method METHOD           ACP auth method (oauth-personal, oauth-business,
+                                 gemini-api-key, agent-platform)
+
+Effort values: none, minimal, low, medium, high, xhigh, max
+  MICROGRAVITY_EFFORT selects the effort when --effort is absent.
+  MICROGRAVITY_CODEMODE selects Code Mode (soft, strict, off; default soft).
+STDOUT
+--codemode: unsupported codemode value 'bogus' (expected one of: soft, strict, off)
 STDERR

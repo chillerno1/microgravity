@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "api.h"
+#include "codemode.h"
 
 namespace {
 
@@ -213,6 +214,7 @@ public:
         text += "\nModel: " + (agent.model.empty() ? std::string("(default)") : agent.model);
         if (!agent.reasoning_effort.empty()) text += "\nThinking effort: " + agent.reasoning_effort;
         if (!agent.mode.empty()) text += "\nMode: " + agent.mode;
+        text += "\nCode Mode: " + std::string(microgravity::codeModeName(agent.code_mode));
         text += "\nSaved turns: " + std::to_string(agent.saved_turns);
         if (agent.context_tokens > 0 || agent.context_limit_tokens > 0) {
             text += "\nContext: " + groupDigits(agent.context_tokens);

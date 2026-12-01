@@ -474,6 +474,66 @@ std::expected<std::vector<std::string_view>, std::string> jsonArrayElements(cons
     return std::unexpected("Unterminated JSON array");
 }
 
+// Split a JSON object into decoded keys and raw views of their member values.
+// The views remain valid only while the input object text remains alive.
+std::expected<std::vector<std::pair<std::string, std::string_view>>, std::string> jsonObjectMembers(
+    const std::string_view object) {
+    std::size_t position = 0;
+    skipWhitespace(object, position);
+    if (position == object.size() || object[position] != '{') {
+        return std::unexpected("Expected a JSON object");
+    }
+    ++position;
+
+    std::vector<std::pair<std::string, std::string_view>> members;
+    skipWhitespace(object, position);
+    if (position < object.size() && object[position] == '}') {
+        ++position;
+        skipWhitespace(object, position);
+        if (position != object.size()) {
+            return std::unexpected("Unexpected data after JSON object");
+        }
+        return members;
+    }
+
+    while (position < object.size()) {
+        auto key = parseJsonString(object, position);
+        if (!key) {
+            return std::unexpected(key.error());
+        }
+        skipWhitespace(object, position);
+        if (position == object.size() || object[position++] != ':') {
+            return std::unexpected("Expected ':' in JSON object");
+        }
+        skipWhitespace(object, position);
+        const std::size_t value_start = position;
+        auto skipped = skipJsonValue(object, position);
+        if (!skipped) {
+            return std::unexpected(skipped.error());
+        }
+        members.emplace_back(std::move(*key), object.substr(value_start, position - value_start));
+
+        skipWhitespace(object, position);
+        if (position == object.size()) {
+            return std::unexpected("Unterminated JSON object");
+        }
+        const char separator = object[position++];
+        if (separator == '}') {
+            skipWhitespace(object, position);
+            if (position != object.size()) {
+                return std::unexpected("Unexpected data after JSON object");
+            }
+            return members;
+        }
+        if (separator != ',') {
+            return std::unexpected("Expected ',' in JSON object");
+        }
+        skipWhitespace(object, position);
+    }
+
+    return std::unexpected("Unterminated JSON object");
+}
+
 namespace {
 
 // Return the length of the UTF-8 character at the start of text, or 0 when it

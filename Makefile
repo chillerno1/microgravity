@@ -2,14 +2,19 @@ UNAME_S := $(shell uname -s)
 PLATFORM_FLAGS :=
 PLATFORM_LIBS :=
 
+if_darwin_gc := -Wl,-dead_strip
+if_linux_gc  := -Wl,--gc-sections
+
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++
 CC  := clang
 SDKROOT := $(shell xcrun --sdk macosx --show-sdk-path)
 PLATFORM_FLAGS += -isysroot $(SDKROOT)
+GC_LDFLAGS := $(if_darwin_gc)
 else ifeq ($(UNAME_S),Linux)
 CXX := g++
 CC  := gcc
+GC_LDFLAGS := $(if_linux_gc)
 else
 $(error Unsupported operating system: $(UNAME_S))
 endif
@@ -36,9 +41,9 @@ ifeq ($(WERROR),1)
 WARNINGS += -Werror
 endif
 
-CXXFLAGS := -std=c++23 -O2 $(WARNINGS) -pthread $(PLATFORM_FLAGS) -isystem vendor/termbox2 -isystem vendor/md4c/src
-CFLAGS   := -std=c17 -Wall -Wextra $(PLATFORM_FLAGS)
-LDFLAGS  := -pthread $(PLATFORM_FLAGS)
+CXXFLAGS := -std=c++23 -Os -ffunction-sections -fdata-sections $(WARNINGS) -pthread $(PLATFORM_FLAGS) -isystem vendor/termbox2 -isystem vendor/md4c/src
+CFLAGS   := -std=c17 -Os -ffunction-sections -fdata-sections -Wall -Wextra $(PLATFORM_FLAGS)
+LDFLAGS  := -pthread $(GC_LDFLAGS) $(PLATFORM_FLAGS)
 LDLIBS   := $(PLATFORM_LIBS)
 
 # The linked executable keeps its symbol table for debuggers and profilers.

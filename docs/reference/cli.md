@@ -10,6 +10,7 @@ microgravity list [--remote]
 microgravity show ID
 microgravity [OPTIONS] resume ID [PROMPT]
 microgravity [OPTIONS] serve [resume ID]
+microgravity mcp-codemode [--cwd DIR] [--add-dir DIR]
 microgravity [OPTIONS]
 microgravity [OPTIONS] PROMPT
 ```
@@ -23,6 +24,7 @@ microgravity [OPTIONS] PROMPT
 - `show ID`: prints the saved user messages, tool calls, tool outputs, and assistant replies from a local conversation file.
 - `resume ID [PROMPT]`: resumes an Antigravity session via ACP `session/resume` (falling back to `session/load`). Restores the saved working directory and model when a local mirror exists, or resumes a remote-only Antigravity session ID directly.
 - `serve [resume ID]`: speaks newline-delimited JSON commands on stdin and events on stdout.
+- `mcp-codemode [--cwd DIR] [--add-dir DIR] [--max-ops N] [--timeout-ms N]`: runs MicroGravity's built-in Code Mode stdio MCP server exposing the batched `execute` tool (spawned automatically by ACP sessions, and also usable standalone).
 
 ## Options
 
@@ -31,6 +33,8 @@ microgravity [OPTIONS] PROMPT
 | `--model MODEL` | Select the Antigravity model |
 | `--effort EFFORT` | Select the thinking level (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `--mode MODE` | Select the execution mode (`default`, `auto_edit`, `plan`, `yolo`) |
+| `--codemode MODE` | Built-in Code Mode policy: `soft` (default), `strict` (also disables native `edit_file`/`write_file`/`run_command`), or `off` |
+| `--no-codemode` | Disable built-in Code Mode (same as `--codemode off`) |
 | `--yolo` | Auto-approve ACP tool permission requests |
 | `--dangerously-skip-permissions` | Auto-approve permissions and pass `--dangerously-skip-permissions` to `agy acp` |
 | `--sandbox` | Pass `--sandbox` to `agy acp` |
@@ -44,6 +48,7 @@ microgravity [OPTIONS] PROMPT
 - `MICROGRAVITY_MODEL`: default model when `--model` is omitted
 - `MICROGRAVITY_EFFORT`: default thinking level when `--effort` is omitted
 - `MICROGRAVITY_MODE`: default execution mode when `--mode` is omitted
+- `MICROGRAVITY_CODEMODE`: default Code Mode policy (`soft`, `strict`, `off`; default `soft`)
 - `MICROGRAVITY_AUTH_METHOD`: default ACP authentication method
 - `MICROGRAVITY_AUTO_APPROVE`: set to `1` or `true` to auto-approve tool permissions
 - `MICROGRAVITY_ACP_COMMAND`: override the ACP binary (default `agy`)

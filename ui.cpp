@@ -1062,8 +1062,121 @@ std::string_view toolVerb(const UiEntry& entry, const bool is_command) {
     return is_command ? "Ran " : "Called ";
 }
 
+void appendCodeModeLines(std::vector<StyledLine>& lines, const UiEntry& entry, const int width,
+                         const bool show_full_output) {
+    const uintattr_t bullet_color = toolBulletColor(entry);
+    StyledLine header;
+    appendSpan(header, "• ", static_cast<uintattr_t>(bullet_color | TB_BOLD));
+    appendSpan(header, entry.finished ? "Execute" : "Running Execute", TB_DEFAULT | TB_BOLD);
+    if (!entry.text.empty()) {
+        appendSpan(header, " (" + entry.text + ")", muted_foreground | TB_DIM);
+    }
+    const StyledLine header_cont = lineWithPrefix({{.text = "  │ ", .foreground = faint_foreground}});
+    appendLines(lines, wrapStyledSpans(header.spans, width, StyledLine{}, header_cont));
+
+    if (!entry.finished) return;
+    if (entry.output.empty()) {
+        StyledLine empty_row = lineWithPrefix({{.text = "  └ ", .foreground = faint_foreground}});
+        appendSpan(empty_row, "(no output)", muted_foreground | TB_DIM);
+        lines.push_back(std::move(empty_row));
+        return;
+    }
+
+    // Separate leading trace rows (`✓ `, `✗ `, `↺ `) from optional verbose output sections.
+    std::vector<std::string_view> trace_rows;
+    std::size_t detail_offset = entry.output.size();
+    for (std::size_t pos = 0; pos < entry.output.size();) {
+        const std::size_t nl = entry.output.find('\n', pos);
+        const std::size_t end = nl == std::string::npos ? entry.output.size() : nl;
+        const std::string_view line(entry.output.data() + pos, end - pos);
+        if (line.starts_with("✓ ") || line.starts_with("✗ ") || line.starts_with("↺ ")) {
+            trace_rows.push_back(line);
+            pos = nl == std::string::npos ? entry.output.size() : nl + 1;
+            continue;
+        }
+        if (line.empty() && !trace_rows.empty()) {
+            detail_offset = nl == std::string::npos ? entry.output.size() : nl + 1;
+            break;
+        }
+        detail_offset = pos;
+        break;
+    }
+
+    const std::string_view detail =
+        detail_offset < entry.output.size() ? std::string_view(entry.output).substr(detail_offset) : std::string_view();
+    const bool has_detail = !detail.empty();
+
+    constexpr std::size_t max_collapsed_trace = 8;
+    const bool collapse_trace = !show_full_output && trace_rows.size() > max_collapsed_trace;
+
+    const auto emit_trace_row = [&](const std::string_view row, const bool is_last) {
+        std::string_view glyph;
+        std::string_view rest = row;
+        uintattr_t glyph_color = muted_foreground;
+        uintattr_t text_color = TB_DEFAULT;
+        if (row.starts_with("✓ ")) {
+            glyph = "✓ ";
+            rest = row.substr(std::string_view("✓ ").size());
+            glyph_color = success_foreground;
+        } else if (row.starts_with("✗ ")) {
+            glyph = "✗ ";
+            rest = row.substr(std::string_view("✗ ").size());
+            glyph_color = error_foreground;
+            text_color = error_foreground;
+        } else if (row.starts_with("↺ ")) {
+            glyph = "↺ ";
+            rest = row.substr(std::string_view("↺ ").size());
+            glyph_color = muted_foreground;
+            text_color = muted_foreground;
+        }
+        const StyledLine first = lineWithPrefix({
+            {.text = is_last ? "  └ " : "  ├ ", .foreground = faint_foreground},
+            {.text = std::string(glyph), .foreground = glyph_color},
+        });
+        const StyledLine cont =
+            lineWithPrefix({{.text = is_last ? "      " : "  │   ", .foreground = faint_foreground}});
+        appendLines(lines, wrapStyledText(rest, width, first, cont, text_color));
+    };
+
+    if (collapse_trace) {
+        for (std::size_t idx = 0; idx < 6; ++idx) {
+            emit_trace_row(trace_rows[idx], false);
+        }
+        StyledLine omitted = lineWithPrefix({{.text = "  ├ ", .foreground = faint_foreground}});
+        appendSpan(omitted, "… +" + std::to_string(trace_rows.size() - 7) + " ops (ctrl + t to expand)",
+                   muted_foreground | TB_DIM);
+        lines.push_back(std::move(omitted));
+        emit_trace_row(trace_rows.back(), !has_detail);
+    } else {
+        for (std::size_t idx = 0; idx < trace_rows.size(); ++idx) {
+            emit_trace_row(trace_rows[idx], !has_detail && idx + 1 == trace_rows.size());
+        }
+    }
+
+    if (!has_detail) return;
+    if (!show_full_output) {
+        std::size_t detail_lines = static_cast<std::size_t>(std::count(detail.begin(), detail.end(), '\n'));
+        if (detail.back() != '\n') ++detail_lines;
+        StyledLine summary = lineWithPrefix({{.text = "  └ ", .foreground = faint_foreground}});
+        appendSpan(
+            summary,
+            "Output " + std::to_string(detail_lines) + (detail_lines == 1 ? " line" : " lines") + " (ctrl + t to view)",
+            muted_foreground | TB_DIM);
+        lines.push_back(std::move(summary));
+        return;
+    }
+
+    const StyledLine output_first = lineWithPrefix({{.text = "  └ ", .foreground = faint_foreground}});
+    const StyledLine output_cont = lineWithPrefix({{.text = "    ", .foreground = faint_foreground}});
+    appendLines(lines, wrapStyledText(detail, width, output_first, output_cont, muted_foreground));
+}
+
 void appendToolLines(std::vector<StyledLine>& lines, const UiEntry& entry, const int width,
                      const bool show_full_output) {
+    if (entry.title == "execute") {
+        appendCodeModeLines(lines, entry, width, show_full_output);
+        return;
+    }
     if (entry.finished && entry.succeeded && entry.edit) {
         appendEditLines(lines, *entry.edit, width);
         return;

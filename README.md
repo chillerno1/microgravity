@@ -17,7 +17,7 @@ cd microgravity
 make
 ```
 
-The stripped binary is written to `build/microgravity` (~900 KiB). Run the test suite with `make test` and footprint checks with `make footprint`.
+The stripped binary is written to `build/microgravity` (~535 KiB). Run the test suite with `make test` and footprint checks with `make footprint`.
 
 ## Quickstart
 
@@ -75,6 +75,25 @@ microgravity list --remote        # Antigravity ACP session/list
 microgravity show <session-id>
 microgravity resume <session-id> [PROMPT]
 microgravity serve [resume <session-id>]
+```
+
+### Built-in Code Mode (multi-edit batched tool execution)
+
+MicroGravity embeds a zero-dependency C++23 stdio MCP server (`microgravity mcp-codemode`) directly inside the same single binary and attaches it to every Antigravity ACP session via `mcpServers`. Instead of burning separate turns for each file read, edit, write, delete, or shell command, Antigravity can batch them into a single `execute` call:
+
+- **Operations**: `read`, `edit` (single, multi-hunk `edits`, `replace_all`, or `glob`), `write`, `rm`, `glob`, `grep`, and `shell`, plus `as`/`files_from` chaining across steps.
+- **Zero nested escaping (`blobs`)**: pass raw multiline snippets once in a top-level `blobs` map and reference them with `old_blob`, `new_blob`, or `content_blob`.
+- **Atomic staging & rollback**: contiguous `edit`/`write`/`rm` ops stage in memory and commit atomically; if any file op fails, all staged or previously committed changes roll back cleanly.
+- **Workspace confinement**: every path is canonicalized and checked against the session's workspace (`--cwd` + `--add-dir`), rejecting `..` and symlink escapes, binary edits, and runaway shell commands.
+- **Compact UI**: renders as a grouped `Execute` tree (`✓` / `✗` per op) with collapsed verbose output (`Ctrl+T` to expand) and human-readable batch summaries in the permission picker.
+
+Control Code Mode with `--codemode` or `MICROGRAVITY_CODEMODE`:
+
+```shell
+microgravity                          # soft mode (default): eager execute MCP + prompt guidance
+microgravity --codemode=strict        # strict mode: also disables built-in edit_file/write_file/run_command
+microgravity --no-codemode            # off: plain ACP session with no Code Mode MCP
+microgravity mcp-codemode --cwd .     # standalone stdio MCP server usable from any MCP client
 ```
 
 ### Global instructions

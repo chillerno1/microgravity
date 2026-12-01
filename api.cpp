@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "acp-client.h"
+#include "codemode.h"
 #include "conversation.h"
 #include "edit.h"
 #include "event-emitter.h"
@@ -601,7 +602,22 @@ std::string GravityApi::buildSessionSetupParams(const std::optional<std::string_
     }
     params += R"("cwd":)";
     json::appendJsonString(params, cwd);
-    params += R"(,"mcpServers":[])";
+
+    if (config_.code_mode != CodeMode::Off) {
+        const std::string command =
+            config_.code_mode_command.empty() ? selfExecutablePath() : config_.code_mode_command;
+        params += R"(,"mcpServers":[{"name":"codemode","command":)";
+        json::appendJsonString(params, command);
+        params += R"(,"args":["mcp-codemode","--cwd",)";
+        json::appendJsonString(params, cwd);
+        for (const std::string& extra : config_.additional_directories) {
+            params += R"(,"--add-dir",)";
+            json::appendJsonString(params, extra);
+        }
+        params += R"(],"env":[]}])";
+    } else {
+        params += R"(,"mcpServers":[])";
+    }
 
     AgentCapabilities caps;
     {
@@ -618,10 +634,32 @@ std::string GravityApi::buildSessionSetupParams(const std::optional<std::string_
         params += ']';
     }
 
-    if (caps.system_prompt_append && !config_.system_prompt_append.empty()) {
-        params += R"(,"_meta":{"antigravity":{"systemPrompt":{"append":)";
-        json::appendJsonString(params, config_.system_prompt_append);
-        params += "}}}";
+    std::string combined_append = config_.system_prompt_append;
+    const std::string_view codemode_prompt = codeModeInstructions(config_.code_mode);
+    if (!codemode_prompt.empty()) {
+        while (!combined_append.empty() && (combined_append.back() == '\n' || combined_append.back() == '\r')) {
+            combined_append.pop_back();
+        }
+        if (!combined_append.empty()) combined_append += "\n\n";
+        combined_append += codemode_prompt;
+    }
+
+    const bool send_prompt = caps.system_prompt_append && !combined_append.empty();
+    const bool send_disabled = config_.code_mode == CodeMode::Strict;
+    if (send_prompt || send_disabled) {
+        params += R"(,"_meta":{"antigravity":{)";
+        bool first_meta = true;
+        if (send_disabled) {
+            params += R"("disabledTools":["edit_file","write_file","run_command"])";
+            first_meta = false;
+        }
+        if (send_prompt) {
+            if (!first_meta) params += ',';
+            params += R"("systemPrompt":{"append":)";
+            json::appendJsonString(params, combined_append);
+            params += '}';
+        }
+        params += "}}";
     }
     params += '}';
     return params;
@@ -1051,8 +1089,14 @@ void GravityApi::handleToolUpdate(const std::string_view update_json, const bool
 
         const std::string_view input_view = (raw_input && *raw_input && **raw_input != "null") ? **raw_input : "";
         const std::string_view output_view = (raw_output && *raw_output && **raw_output != "null") ? **raw_output : "";
-        const std::string command = extractToolCommand(input_view, output_view);
-        if (!command.empty()) {
+        if (isCodeModeToolCall(tool.name, input_view)) {
+            tool.name = "execute";
+            if (std::string summary = summarizeCodeModeInput(input_view); !summary.empty()) {
+                tool.args = std::move(summary);
+            } else if (!input_view.empty() && tool.args.empty()) {
+                tool.args = boundText(input_view, maximum_tool_output_bytes);
+            }
+        } else if (const std::string command = extractToolCommand(input_view, output_view); !command.empty()) {
             tool.command = command;
             tool.name = "bash";
             tool.args = makeCommandJson(command);
@@ -1147,8 +1191,13 @@ std::expected<std::string, AcpRpcError> GravityApi::handlePermissionRequest(cons
         if (auto title = json::nullableJsonStringMember(**tc, "title"); title && *title) req.title = std::move(**title);
         if (auto kind = json::nullableJsonStringMember(**tc, "kind"); kind && *kind) req.kind = std::move(**kind);
         if (auto raw_input = json::findJsonMember(**tc, "rawInput"); raw_input && *raw_input && **raw_input != "null") {
-            const std::string command = extractToolCommand(**raw_input, {});
-            req.detail = !command.empty() ? command : boundText(**raw_input, 512);
+            if (isCodeModeToolCall(req.title, **raw_input)) {
+                const std::string summary = summarizeCodeModeInput(**raw_input);
+                req.detail = !summary.empty() ? summary : boundText(**raw_input, 512);
+            } else {
+                const std::string command = extractToolCommand(**raw_input, {});
+                req.detail = !command.empty() ? command : boundText(**raw_input, 512);
+            }
         }
     }
     req.is_question = req.tool_call_id.starts_with("interaction_");
@@ -1503,6 +1552,7 @@ std::expected<GravityApiStatus, std::string> GravityApi::status() const {
         .model_label = active_model_label_.empty() ? active_model_ : active_model_label_,
         .reasoning_effort = active_effort_,
         .mode = active_mode_,
+        .code_mode = config_.code_mode,
         .saved_turns = conversation_file_ ? conversation_file_->turnCount() : 0,
         .context_tokens = context_tokens_,
         .context_limit_tokens = context_limit_tokens_,

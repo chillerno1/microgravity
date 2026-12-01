@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "api.h"
+#include "codemode.h"
 #include "conversation.h"
 #include "edit.h"
 #include "event-emitter.h"
@@ -62,6 +63,7 @@ void printUsage(const std::string_view executable) {
               << "  " << executable << " show ID\n"
               << "  " << executable << " [OPTIONS] resume ID [PROMPT]\n"
               << "  " << executable << " [OPTIONS] serve [resume ID]\n"
+              << "  " << executable << " mcp-codemode [--cwd DIR] [--add-dir DIR]\n"
               << "  " << executable << " [OPTIONS]\n"
               << "  " << executable << " [OPTIONS] PROMPT\n"
               << "\n"
@@ -69,6 +71,8 @@ void printUsage(const std::string_view executable) {
               << "  --model MODEL                  Select the Antigravity model\n"
               << "  --effort EFFORT                Select the thinking level\n"
               << "  --mode MODE                    Select the execution mode\n"
+              << "  --codemode MODE                Built-in Code Mode batch MCP (soft, strict, off)\n"
+              << "  --no-codemode                  Disable built-in Code Mode (same as --codemode off)\n"
               << "  --yolo                         Auto-approve tool permission requests\n"
               << "  --dangerously-skip-permissions Forward --dangerously-skip-permissions to agy acp\n"
               << "  --sandbox                      Run agy acp with terminal sandbox enabled\n"
@@ -78,7 +82,8 @@ void printUsage(const std::string_view executable) {
               << "                                 gemini-api-key, agent-platform)\n"
               << "\n"
               << "Effort values: " << effortValueList() << "\n"
-              << "  MICROGRAVITY_EFFORT selects the effort when --effort is absent.\n";
+              << "  MICROGRAVITY_EFFORT selects the effort when --effort is absent.\n"
+              << "  MICROGRAVITY_CODEMODE selects Code Mode (soft, strict, off; default soft).\n";
 }
 
 int fail(const std::string_view message) {
@@ -93,6 +98,8 @@ struct AgentRequest {
     bool reasoning_effort_explicit = false;
     std::string mode;
     bool mode_explicit = false;
+    microgravity::CodeMode code_mode = microgravity::CodeMode::Soft;
+    bool code_mode_explicit = false;
     std::string auth_method;
     std::string agent_name;
     std::vector<std::string> add_dirs;
@@ -143,6 +150,24 @@ std::expected<void, std::string> parseAgentOptions(const std::span<char* const> 
             if (!value) return std::unexpected(value.error());
             request.mode = std::move(*value);
             request.mode_explicit = true;
+        } else if (flag == "--codemode") {
+            auto value = takeOptionValue(arguments, argument, flag, "a codemode value (soft, strict, off)");
+            if (!value) return std::unexpected(value.error());
+            auto parsed = microgravity::parseCodeMode(*value, "--codemode");
+            if (!parsed) return std::unexpected(parsed.error());
+            request.code_mode = *parsed;
+            request.code_mode_explicit = true;
+        } else if (flag.starts_with("--codemode=")) {
+            const std::string_view value = flag.substr(std::string_view("--codemode=").size());
+            auto parsed = microgravity::parseCodeMode(value, "--codemode");
+            if (!parsed) return std::unexpected(parsed.error());
+            request.code_mode = *parsed;
+            request.code_mode_explicit = true;
+            ++argument;
+        } else if (flag == "--no-codemode") {
+            request.code_mode = microgravity::CodeMode::Off;
+            request.code_mode_explicit = true;
+            ++argument;
         } else if (flag == "--auth-method") {
             auto value = takeOptionValue(arguments, argument, flag, "an auth method");
             if (!value) return std::unexpected(value.error());
@@ -352,6 +377,7 @@ int runLogout() {
 int runModels() {
     microgravity::GravityApiConfig config = baseAcpConfig();
     config.persist_conversation = false;
+    config.code_mode = microgravity::CodeMode::Off;
     microgravity::GravityApi agent(std::move(config));
     if (auto ready = agent.initializeConversation(); !ready) {
         return fail(ready.error());
@@ -773,6 +799,13 @@ std::expected<void, std::string> applyEnvironmentDefaults(microgravity::GravityA
             config.mode = value;
         }
     }
+    if (!request.code_mode_explicit) {
+        if (const char* value = std::getenv("MICROGRAVITY_CODEMODE"); value != nullptr && *value != '\0') {
+            auto parsed = microgravity::parseCodeMode(value, "MICROGRAVITY_CODEMODE");
+            if (!parsed) return std::unexpected(parsed.error());
+            config.code_mode = *parsed;
+        }
+    }
     if (const char* value = std::getenv("MICROGRAVITY_AUTO_APPROVE");
         value != nullptr && (std::string_view(value) == "1" || std::string_view(value) == "true")) {
         config.auto_approve_permissions = true;
@@ -780,9 +813,43 @@ std::expected<void, std::string> applyEnvironmentDefaults(microgravity::GravityA
     return {};
 }
 
+int runMcpCodeMode(const std::span<char* const> arguments) {
+    microgravity::CodeModeOptions options;
+    for (std::size_t idx = 2; idx < arguments.size();) {
+        const std::string_view flag(arguments[idx]);
+        if (flag == "--cwd") {
+            auto value = takeOptionValue(arguments, idx, flag, "a directory path");
+            if (!value) return fail(value.error());
+            options.root = *value;
+        } else if (flag == "--add-dir") {
+            auto value = takeOptionValue(arguments, idx, flag, "a directory path");
+            if (!value) return fail(value.error());
+            options.additional_roots.emplace_back(*value);
+        } else if (flag == "--max-ops") {
+            auto value = takeOptionValue(arguments, idx, flag, "an operation count");
+            if (!value) return fail(value.error());
+            const unsigned long parsed = std::strtoul(value->c_str(), nullptr, 10);
+            if (parsed == 0 || parsed > 128) return fail("--max-ops must be between 1 and 128");
+            options.max_ops = static_cast<std::size_t>(parsed);
+        } else if (flag == "--timeout-ms") {
+            auto value = takeOptionValue(arguments, idx, flag, "a timeout in milliseconds");
+            if (!value) return fail(value.error());
+            const long parsed = std::strtol(value->c_str(), nullptr, 10);
+            if (parsed < 100 || parsed > 300000) return fail("--timeout-ms must be between 100 and 300000");
+            options.max_batch_timeout_ms = parsed;
+        } else {
+            return fail("Unknown mcp-codemode option: " + std::string(flag));
+        }
+    }
+    return microgravity::runCodeModeMcpServer(options, std::cin, std::cout);
+}
+
 std::optional<int> runCommand(const std::span<char* const> arguments, const std::string_view executable) {
     if (arguments.size() <= 1) return std::nullopt;
     const std::string_view command(arguments[1]);
+    if (command == "mcp-codemode") {
+        return runMcpCodeMode(arguments);
+    }
     if (command == "--help" || command == "-h") {
         printUsage(executable);
         return 0;
@@ -848,7 +915,7 @@ std::expected<std::optional<std::filesystem::path>, std::string> prepareResume(A
 }
 
 std::expected<microgravity::GravityApiConfig, std::string> configureAgent(
-    AgentRequest& request, std::optional<std::filesystem::path> resume_path) {
+    AgentRequest& request, std::optional<std::filesystem::path> resume_path, const std::string_view executable) {
     microgravity::GravityApiConfig config = baseAcpConfig();
     if (request.sandbox) config.acp_args.emplace_back("--sandbox");
     if (request.dangerously_skip_permissions) config.acp_args.emplace_back("--dangerously-skip-permissions");
@@ -864,6 +931,8 @@ std::expected<microgravity::GravityApiConfig, std::string> configureAgent(
     config.model = std::move(request.model);
     config.reasoning_effort = std::move(request.reasoning_effort);
     config.mode = std::move(request.mode);
+    config.code_mode = request.code_mode;
+    config.code_mode_command = microgravity::selfExecutablePath(executable);
     if (!request.auth_method.empty()) config.auth_method = std::move(request.auth_method);
     config.auto_approve_permissions = request.yolo;
     config.resume_session_id = request.resume_id;
@@ -891,7 +960,7 @@ int runAgent(const std::span<char* const> arguments, const std::string_view exec
     auto resume_path = prepareResume(*request);
     if (!resume_path) return fail(resume_path.error());
 
-    auto config = configureAgent(*request, std::move(*resume_path));
+    auto config = configureAgent(*request, std::move(*resume_path), executable);
     if (!config) return fail(config.error());
 
     if (request->serve) {
