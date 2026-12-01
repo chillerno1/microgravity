@@ -3,7 +3,7 @@
 conv_home=$TEST_WORKDIR/conv-home
 conv_project=$TEST_WORKDIR/conv-project
 mkdir -p "$conv_home" "$conv_project" || exit 1
-case_cwd=$conv_project
+case_cwd=$(CDPATH='' cd "$conv_project" && pwd -P) || exit 1
 
 expect_process "T4.1: one-shot prompt persists local conversation mirror" 0 \
     run_with_mock tool-and-diff env MICROGRAVITY_HOME="$conv_home" \
@@ -27,7 +27,7 @@ conv_id=$(basename "$conv_file" .jsonl)
 expect_process "T4.2: list shows saved local conversations" 0 \
     sh -c 'MICROGRAVITY_HOME="$1" PATH="$2:$PATH" microgravity list | awk -F "\t" "{print \$1 \"\t\" \$3 \"\t\" \$4}"' \
     list-check "$conv_home" "$TEST_BIN_DIR" <<STDOUT 3<<'STDERR'
-$conv_id	gemini-4-neon	$conv_project
+$conv_id	gemini-4-neon	$case_cwd
 STDOUT
 STDERR
 

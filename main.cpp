@@ -410,7 +410,7 @@ public:
     explicit HeadlessInterrupts(microgravity::GravityApi& agent) {
         sigemptyset(&signals_);
         for (const int signal_number : {SIGINT, SIGTERM}) {
-            struct sigaction action{};
+            struct sigaction action = {};
             if (sigaction(signal_number, nullptr, &action) == 0 && action.sa_handler != SIG_IGN) {
                 sigaddset(&signals_, signal_number);
                 wake_signal_ = signal_number;

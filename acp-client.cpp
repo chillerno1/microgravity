@@ -48,7 +48,7 @@ std::string systemError(const std::string_view operation, const int error_number
 
 void ignoreSigpipeOnce() {
     static const bool ignored = [] {
-        struct sigaction action{};
+        struct sigaction action = {};
         action.sa_handler = SIG_IGN;
         sigemptyset(&action.sa_mask);
         (void)sigaction(SIGPIPE, &action, nullptr);
@@ -204,7 +204,7 @@ std::expected<std::unique_ptr<AcpClient>, std::string> AcpClient::start(const Ac
         sigset_t empty_mask{};
         sigemptyset(&empty_mask);
         (void)pthread_sigmask(SIG_SETMASK, &empty_mask, nullptr);
-        struct sigaction default_action{};
+        struct sigaction default_action = {};
         default_action.sa_handler = SIG_DFL;
         sigemptyset(&default_action.sa_mask);
         (void)sigaction(SIGPIPE, &default_action, nullptr);

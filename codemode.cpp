@@ -31,6 +31,7 @@
 #include <fstream>
 #include <ios>
 #include <istream>
+#include <limits>
 #include <optional>
 #include <ostream>
 #include <ranges>
@@ -663,8 +664,8 @@ public:
                 if (auto made = ensureParentDirs(parentDir(entry.path)); !made) {
                     return std::unexpected(made.error());
                 }
-                const std::optional<fs::perms> perms =
-                    entry.originally_existed ? std::optional<fs::perms>(entry.original_perms) : std::nullopt;
+                std::optional<fs::perms> perms;
+                if (entry.originally_existed) perms.emplace(entry.original_perms);
                 auto written = writeFileAtomic(entry.path, entry.content, perms, temp_seq_);
                 if (!written) return std::unexpected(roots_.display(entry.path) + ": " + written.error());
             } else {
@@ -1418,10 +1419,10 @@ private:
         const bool silent = silent_opt->value_or(false);
 
         const std::size_t start_line = static_cast<std::size_t>(std::max<std::int64_t>(1, start_opt->value_or(1)));
-        const std::optional<std::size_t> end_line =
-            *end_opt ? std::optional<std::size_t>(static_cast<std::size_t>(std::max<std::int64_t>(1, **end_opt)))
-                     : std::nullopt;
-        if (end_line && *end_line < start_line) {
+        const auto& requested_end = *end_opt;
+        const std::size_t end_line = requested_end ? static_cast<std::size_t>(std::max<std::int64_t>(1, *requested_end))
+                                                   : std::numeric_limits<std::size_t>::max();
+        if (end_line < start_line) {
             return std::unexpected("read end_line cannot be less than start_line");
         }
 
@@ -1444,7 +1445,7 @@ private:
                 const std::size_t nl = text->find('\n', pos);
                 const std::size_t line_end = nl == std::string::npos ? text->size() : nl;
                 const std::size_t next_pos = nl == std::string::npos ? text->size() : nl + 1;
-                if (total_lines >= start_line && (!end_line || total_lines <= *end_line)) {
+                if (total_lines >= start_line && total_lines <= end_line) {
                     std::string_view line = std::string_view(*text).substr(pos, line_end - pos);
                     if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
                     const std::string numbered = std::to_string(total_lines) + ": " + std::string(line) + "\n";

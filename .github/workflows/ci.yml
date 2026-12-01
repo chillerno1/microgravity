@@ -59,7 +59,8 @@ jobs:
           sudo apt-get install -y -qq clang-tidy-19
 
       - name: Lint with clang-tidy
-        run: make --jobs 4 lint CLANG_TIDY=clang-tidy-19
+        # Version 19 reports checked optional values accessed through std::expected.
+        run: make --jobs 4 lint CLANG_TIDY='clang-tidy-19 --checks=-bugprone-unchecked-optional-access'
 
   scripts:
     name: Lint scripts

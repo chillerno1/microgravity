@@ -1058,8 +1058,8 @@ void GravityApi::handleSessionUpdate(const std::string_view update_json) {
         auto used = json::jsonUnsignedMember(update_json, "used");
         auto size = json::jsonUnsignedMember(update_json, "size");
         const std::lock_guard lock(state_mutex_);
-        if (used && *used) context_tokens_ = static_cast<std::size_t>(**used);
-        if (size && *size && **size > 0) context_limit_tokens_ = static_cast<std::size_t>(**size);
+        if (used && *used) context_tokens_ = **used;
+        if (size && *size && **size > 0) context_limit_tokens_ = **size;
         return;
     }
 }
@@ -1385,7 +1385,7 @@ std::expected<GravityApiResponse, std::string> GravityApi::sendUserMessage(const
         if (!input || !*input) input = json::jsonUnsignedMember(**usage, "totalTokens");
         if (input && *input) {
             const std::lock_guard lock(state_mutex_);
-            context_tokens_ = static_cast<std::size_t>(**input);
+            context_tokens_ = **input;
         }
     }
 
