@@ -117,6 +117,12 @@ format-check:
 clean:
 	rm -rf build
 
+BINDIR ?= $(HOME)/.local/bin
+
+install: $(TARGET)
+	@mkdir -p "$(BINDIR)"
+	install -m 755 $(TARGET) "$(BINDIR)/microgravity"
+
 test:
 	@sh tests/run.sh
 
@@ -137,4 +143,4 @@ FORCE:
 
 -include $(DEPENDENCIES)
 
-.PHONY: all clean test footprint lint format format-check FORCE
+.PHONY: all clean install test footprint lint format format-check FORCE
