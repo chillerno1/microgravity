@@ -775,7 +775,7 @@ void insertPaste(UiState& state) {
     if (character_count > large_paste_character_threshold || pasteNeedsSafeDisplay(state.paste)) {
         const std::string base = "[Pasted Content " + std::to_string(character_count) + " chars]";
         displayed = base;
-        for (std::size_t number = 2; state.input.find(displayed) != std::string::npos; ++number) {
+        for (std::size_t number = 2; state.input.contains(displayed); ++number) {
             displayed = base + " #" + std::to_string(number);
         }
         state.pending_pastes.emplace_back(displayed, std::move(state.paste));
@@ -1088,7 +1088,7 @@ void appendCodeModeLines(std::vector<StyledLine>& lines, const UiEntry& entry, c
     for (std::size_t pos = 0; pos < entry.output.size();) {
         const std::size_t nl = entry.output.find('\n', pos);
         const std::size_t end = nl == std::string::npos ? entry.output.size() : nl;
-        const std::string_view line(entry.output.data() + pos, end - pos);
+        const std::string_view line = std::string_view(entry.output).substr(pos, end - pos);
         if (line.starts_with("✓ ") || line.starts_with("✗ ") || line.starts_with("↺ ")) {
             trace_rows.push_back(line);
             pos = nl == std::string::npos ? entry.output.size() : nl + 1;
@@ -1831,7 +1831,7 @@ bool handlePermissionKey(UiState& state, PendingPermission& pending_permission, 
 
 // An open picker is modal: it takes every key except quitting, redrawing
 // and scrolling.
-bool handlePickerKey(UiState& state, microgravity::GravityApi& api, TurnFuture& turn,
+bool handlePickerKey(UiState& state, microgravity::GravityApi& api, const TurnFuture& turn,
                      const microgravity::SlashCommandRegistry& commands, const tb_event& event) {
     if (!state.picker || event.key == TB_KEY_CTRL_Q || event.key == TB_KEY_CTRL_L || isScrollKey(event)) {
         return false;

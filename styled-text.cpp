@@ -55,7 +55,7 @@ void appendSpan(StyledLine& line, const std::string_view text, const uintattr_t 
     if (!line.spans.empty() && line.spans.back().foreground == foreground) {
         line.spans.back().text.append(text);
     } else {
-        line.spans.push_back({std::string(text), foreground});
+        line.spans.push_back({.text = std::string(text), .foreground = foreground});
     }
 }
 

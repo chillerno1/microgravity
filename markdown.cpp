@@ -475,7 +475,7 @@ private:
         for (const std::size_t width : widths) {
             total_width += width;
         }
-        if (total_width <= static_cast<std::size_t>(width_)) {
+        if (std::cmp_less_equal(total_width, width_)) {
             renderColumnTable(table_->rows, widths);
         } else {
             renderRecordTable(table_->rows);
@@ -512,7 +512,7 @@ private:
                     appendSpan(line, span.text, mergeStyle(span.foreground, header_style));
                 }
                 const int cell_width = textWidth(plainText(cell));
-                const std::size_t padding = widths[column] > static_cast<std::size_t>(cell_width)
+                const std::size_t padding = std::cmp_greater(widths[column], cell_width)
                                                 ? widths[column] - static_cast<std::size_t>(cell_width)
                                                 : 0;
                 appendSpan(line, std::string(padding, ' '));

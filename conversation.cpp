@@ -164,15 +164,14 @@ std::string modelRecord(const std::string_view model) {
     return record;
 }
 
-std::expected<void, std::string> writeAll(const int descriptor, const std::string_view bytes) {
-    std::size_t written = 0;
-    while (written < bytes.size()) {
-        const ssize_t count = ::write(descriptor, bytes.data() + written, bytes.size() - written);
+std::expected<void, std::string> writeAll(const int descriptor, std::string_view bytes) {
+    while (!bytes.empty()) {
+        const ssize_t count = ::write(descriptor, bytes.data(), bytes.size());
         if (count < 0) {
             if (errno == EINTR) continue;
             return std::unexpected(systemError("Could not write conversation"));
         }
-        written += static_cast<std::size_t>(count);
+        bytes.remove_prefix(static_cast<std::size_t>(count));
     }
     return {};
 }

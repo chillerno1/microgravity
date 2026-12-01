@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -54,7 +55,7 @@ std::expected<std::uint32_t, std::string> parseHexCodePoint(const std::string_vi
         if (digit < 0) {
             return std::unexpected("Invalid Unicode escape in JSON string");
         }
-        code_point = code_point * 16 + static_cast<std::uint32_t>(digit);
+        code_point = (code_point * 16) + static_cast<std::uint32_t>(digit);
     }
 
     return code_point;
@@ -502,7 +503,11 @@ std::expected<std::vector<std::pair<std::string, std::string_view>>, std::string
             return std::unexpected(key.error());
         }
         skipWhitespace(object, position);
-        if (position == object.size() || object[position++] != ':') {
+        if (position == object.size()) {
+            return std::unexpected("Expected ':' in JSON object");
+        }
+        const char colon = object[position++];
+        if (colon != ':') {
             return std::unexpected("Expected ':' in JSON object");
         }
         skipWhitespace(object, position);

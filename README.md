@@ -9,12 +9,20 @@ MicroGravity is derived from [MicroCodex](https://github.com/chillerno1/microcod
 - [Antigravity CLI (`agy`)](https://antigravity.google/docs/install) installed and available on `PATH`
 - Building from source requires a C++23 compiler (`g++` or `clang++`) and `make` — no libcurl or OpenSSL runtime dependencies are required.
 
+## Install
+
+Install the latest release (Linux x86_64/arm64, macOS Apple Silicon/Intel):
+
+```shell
+curl -fsSL https://github.com/chillerno1/microgravity/releases/latest/download/install.sh | sh
+```
+
 ## Building from source
 
 ```shell
-git clone --recurse-submodules <repo-url> microgravity
+git clone --recurse-submodules https://github.com/chillerno1/microgravity.git
 cd microgravity
-make
+make && make install
 ```
 
 The stripped binary is written to `build/microgravity` (~535 KiB). Run the test suite with `make test` and footprint checks with `make footprint`.

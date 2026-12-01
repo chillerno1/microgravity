@@ -23,9 +23,7 @@ constexpr uintattr_t variable_style = 14;
 constexpr uintattr_t operator_style = 13;
 constexpr uintattr_t comment_style = 245 | TB_DIM;
 
-bool isShellOperator(const char character) {
-    return std::string_view("|&;()<> ").find(character) != std::string_view::npos;
-}
+bool isShellOperator(const char character) { return std::string_view("|&;()<> ").contains(character); }
 
 bool isKeyword(const std::string_view word) {
     constexpr std::array<std::string_view, 16> keywords = {
@@ -56,8 +54,8 @@ bool isAssignment(const std::string_view word) {
     if (!valid_first(static_cast<unsigned char>(word.front()))) {
         return false;
     }
-    return std::all_of(word.begin() + 1, word.begin() + static_cast<std::ptrdiff_t>(equals),
-                       [&](const char character) { return valid_rest(static_cast<unsigned char>(character)); });
+    return std::ranges::all_of(word.substr(1, equals - 1),
+                               [&](const char character) { return valid_rest(static_cast<unsigned char>(character)); });
 }
 
 std::size_t quotedEnd(const std::string_view source, const std::size_t start) {

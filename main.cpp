@@ -258,7 +258,7 @@ microgravity::GravityApiConfig baseAcpConfig() {
 }
 
 std::expected<std::filesystem::path, std::string> conversationPath(const std::string_view id) {
-    if (id.empty() || id.find('/') != std::string_view::npos || id == "." || id == "..") {
+    if (id.empty() || id.contains('/') || id == "." || id == "..") {
         return std::unexpected("Invalid conversation ID");
     }
     auto directory = microgravity::conversationDirectory();
@@ -888,7 +888,7 @@ std::expected<std::optional<std::filesystem::path>, std::string> prepareResume(A
     const std::optional<std::string>& resume_id = request.resume_id;
     if (!resume_id) return std::optional<std::filesystem::path>{};
 
-    if (resume_id->empty() || resume_id->find('/') != std::string::npos || *resume_id == "." || *resume_id == "..") {
+    if (resume_id->empty() || resume_id->contains('/') || *resume_id == "." || *resume_id == "..") {
         return std::unexpected("Invalid conversation ID");
     }
 

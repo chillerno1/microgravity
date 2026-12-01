@@ -239,7 +239,7 @@ ExtractedToolContent extractToolContent(const std::string_view content_array_jso
         if (**type == "content") {
             auto inner = json::findJsonMember(entry, "content");
             if (inner && *inner) {
-                std::string piece = extractContentBlockText(**inner);
+                const std::string piece = extractContentBlockText(**inner);
                 if (!piece.empty()) {
                     if (!extracted.text.empty()) extracted.text += '\n';
                     extracted.text += piece;
@@ -401,7 +401,7 @@ std::expected<std::string, std::string> loadGlobalInstructions() {
 }
 
 std::expected<std::vector<RemoteSessionSummary>, std::string> listRemoteSessions(const GravityApiConfig& config) {
-    AcpProcessConfig proc{
+    const AcpProcessConfig proc{
         .command = config.acp_command,
         .args = config.acp_args,
         .working_directory = resolveWorkingDirectory(config.working_directory),
@@ -466,7 +466,7 @@ std::expected<std::vector<RemoteSessionSummary>, std::string> listRemoteSessions
 }
 
 std::expected<void, std::string> logoutAntigravity(const GravityApiConfig& config) {
-    AcpProcessConfig proc{
+    const AcpProcessConfig proc{
         .command = config.acp_command,
         .args = config.acp_args,
         .working_directory = resolveWorkingDirectory(config.working_directory),
@@ -507,7 +507,7 @@ std::expected<void, std::string> GravityApi::ensureConnected() {
         }
     }
 
-    AcpProcessConfig proc{
+    const AcpProcessConfig proc{
         .command = config_.acp_command,
         .args = config_.acp_args,
         .working_directory = resolveWorkingDirectory(config_.working_directory),
@@ -540,7 +540,7 @@ std::expected<void, std::string> GravityApi::ensureConnected() {
             caps.load_session = **load;
         }
         if (auto sc = json::findJsonMember(**agent_caps, "sessionCapabilities"); sc && *sc && **sc != "null") {
-            auto has_cap = [&](const std::string_view key) {
+            const auto has_cap = [&](const std::string_view key) {
                 auto found = json::findJsonMember(**sc, key);
                 return found && *found && **found != "null";
             };
@@ -806,7 +806,7 @@ std::expected<void, std::string> GravityApi::openOrResumeSession(const bool allo
         if (allow_auth_retry && response.error().code == auth_required_code) {
             const char* api_key = std::getenv("GEMINI_API_KEY");
             if (config_.auth_method.empty() && api_key != nullptr && *api_key != '\0') {
-                auto auth = client->request("authenticate", R"({"methodId":"gemini-api-key"})", timeout);
+                const auto auth = client->request("authenticate", R"({"methodId":"gemini-api-key"})", timeout);
                 if (auth) {
                     return openOrResumeSession(false);
                 }
@@ -926,7 +926,7 @@ std::expected<void, std::string> GravityApi::openLocalConversation(const bool re
         return {};
     }
 
-    ConversationMetadata metadata{
+    const ConversationMetadata metadata{
         .version = 1,
         .id = sid,
         .created_at = currentTimestamp(),
@@ -1117,12 +1117,16 @@ void GravityApi::handleToolUpdate(const std::string_view update_json, const bool
             tool.output = extractRawOutputText(output_view);
         }
 
-        const std::string status_str =
-            (status && *status) ? **status : (initial ? std::string("pending") : std::string());
+        std::string status_str;
+        if (status && *status) {
+            status_str = **status;
+        } else if (initial) {
+            status_str = "pending";
+        }
 
         if (!tool.started) {
             tool.started = true;
-            ToolCallRecord record{
+            const ToolCallRecord record{
                 .call_id = tool.call_id,
                 .name = tool.name,
                 .arguments = tool.args,
@@ -1359,7 +1363,9 @@ std::expected<GravityApiResponse, std::string> GravityApi::sendUserMessage(const
                 completed_turn.saved_items.push_back(assistantMessageItem(completed_turn.assistant_text));
             }
             if (conversation_file_) {
-                (void)conversation_file_->appendTurn(next_turn_number_++, turn_id, completed_turn.saved_items);
+                const auto saved =
+                    conversation_file_->appendTurn(next_turn_number_++, turn_id, completed_turn.saved_items);
+                (void)saved;
             }
             emitEvent({.type = GravityEventType::TurnInterrupted,
                        .turn_id = turn_id,
@@ -1389,7 +1395,8 @@ std::expected<GravityApiResponse, std::string> GravityApi::sendUserMessage(const
 
     if (stop_reason == "cancelled" || interrupted) {
         if (conversation_file_) {
-            (void)conversation_file_->appendTurn(next_turn_number_++, turn_id, completed_turn.saved_items);
+            const auto saved = conversation_file_->appendTurn(next_turn_number_++, turn_id, completed_turn.saved_items);
+            (void)saved;
         }
         emitEvent(
             {.type = GravityEventType::TurnInterrupted, .turn_id = turn_id, .text = std::string(interrupted_message)});
@@ -1454,7 +1461,8 @@ void GravityApi::interrupt() noexcept {
         std::string params = R"({"sessionId":)";
         json::appendJsonString(params, session_id);
         params += '}';
-        (void)client->notify("session/cancel", params);
+        const auto sent = client->notify("session/cancel", params);
+        (void)sent;
     }
 }
 
@@ -1485,7 +1493,8 @@ void GravityApi::shutdown() noexcept {
             std::string params = R"({"sessionId":)";
             json::appendJsonString(params, session_id);
             params += '}';
-            (void)client->request("session/close", params, std::chrono::seconds(2));
+            const auto closed = client->request("session/close", params, std::chrono::seconds(2));
+            (void)closed;
         }
         client->close();
     }
@@ -1518,7 +1527,8 @@ std::expected<void, std::string> GravityApi::resetConversation() {
         std::string close_params = R"({"sessionId":)";
         json::appendJsonString(close_params, old_session);
         close_params += '}';
-        (void)client->request("session/close", close_params, std::chrono::seconds(5));
+        const auto closed = client->request("session/close", close_params, std::chrono::seconds(5));
+        (void)closed;
     }
 
     config_.resume_session_id.reset();

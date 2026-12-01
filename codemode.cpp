@@ -11,7 +11,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#if defined(__APPLE__)
+#ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
 
@@ -33,6 +33,7 @@
 #include <istream>
 #include <optional>
 #include <ostream>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -115,7 +116,7 @@ std::pair<std::size_t, std::size_t> countDiffLines(const std::string_view old_te
     return {added, removed};
 }
 
-bool containsNul(const std::string_view text) noexcept { return text.find('\0') != std::string_view::npos; }
+bool containsNul(const std::string_view text) noexcept { return text.contains('\0'); }
 
 bool isSkippedDir(const std::string_view name) noexcept {
     return name == ".git" || name == "node_modules" || name == ".hg" || name == ".svn";
@@ -143,7 +144,7 @@ void sortAndUniqueStrings(std::vector<std::string>& items) {
         }
         items[j] = std::move(key);
     }
-    items.erase(std::unique(items.begin(), items.end()), items.end());
+    items.erase(std::ranges::unique(items).begin(), items.end());
 }
 
 std::string stripTrailingSlash(std::string path) {
@@ -205,10 +206,8 @@ public:
     [[nodiscard]] const std::string& primary() const noexcept { return primary_; }
 
     [[nodiscard]] bool contains(const std::string_view canonical_path) const noexcept {
-        for (const std::string& root : roots_) {
-            if (isWithinRootString(canonical_path, root)) return true;
-        }
-        return false;
+        return std::ranges::any_of(
+            roots_, [canonical_path](const std::string& root) { return isWithinRootString(canonical_path, root); });
     }
 
     [[nodiscard]] std::expected<std::string, std::string> resolve(const std::string_view raw,
@@ -232,7 +231,7 @@ public:
             if (ec || !contains(parent)) {
                 return std::unexpected("Path escapes workspace: " + std::string(raw));
             }
-            const std::string resolved = (parent == "/" ? std::string("/") : parent + "/") + name;
+            std::string resolved = (parent == "/" ? std::string("/") : parent + "/") + name;
             if (!contains(resolved) || resolved == primary_) {
                 return std::unexpected("Path escapes workspace: " + std::string(raw));
             }
@@ -243,7 +242,7 @@ public:
         if (ec) {
             return std::unexpected("Could not resolve path '" + std::string(raw) + "': " + ec.message());
         }
-        const std::string resolved = stripTrailingSlash(canon.generic_string());
+        std::string resolved = stripTrailingSlash(canon.generic_string());
         if (!contains(resolved)) {
             return std::unexpected("Path escapes workspace: " + std::string(raw));
         }
@@ -292,8 +291,9 @@ std::vector<std::string> expandGlobBraces(const std::string_view pattern) {
                 continue;
             }
             changed = true;
-            const std::string_view prefix(current.data(), open);
-            const std::string_view suffix(current.data() + close + 1, current.size() - close - 1);
+            const std::string_view view(current);
+            const std::string_view prefix = view.substr(0, open);
+            const std::string_view suffix = view.substr(close + 1);
             std::size_t seg_start = open + 1;
             commas.push_back(close);
             for (const std::size_t sep : commas) {
@@ -301,7 +301,7 @@ std::vector<std::string> expandGlobBraces(const std::string_view pattern) {
                 std::string expanded;
                 expanded.reserve(prefix.size() + (sep - seg_start) + suffix.size());
                 expanded.append(prefix);
-                expanded.append(current.data() + seg_start, sep - seg_start);
+                expanded.append(view.substr(seg_start, sep - seg_start));
                 expanded.append(suffix);
                 next.push_back(std::move(expanded));
                 seg_start = sep + 1;
@@ -324,14 +324,14 @@ bool matchGlobAtom(const std::string_view pat, const std::string_view str, std::
                 if (p == pat.size()) return true;
                 if (matchGlobAtom(pat, str, p, s, steps)) return true;
                 for (std::size_t idx = s; idx < str.size(); ++idx) {
-                    if (!slash_after || str[idx] == '/') {
-                        if (matchGlobAtom(pat, str, p, idx + 1, steps)) return true;
+                    if ((!slash_after || str[idx] == '/') && matchGlobAtom(pat, str, p, idx + 1, steps)) {
+                        return true;
                     }
                 }
                 return false;
             }
             ++p;
-            while (p < pat.size() && pat[p] == '*' && !(p + 1 < pat.size() && pat[p + 1] == '*')) ++p;
+            while (p < pat.size() && pat[p] == '*' && (p + 1 >= pat.size() || pat[p + 1] != '*')) ++p;
             for (std::size_t idx = s;; ++idx) {
                 if (matchGlobAtom(pat, str, p, idx, steps)) return true;
                 if (idx == str.size() || str[idx] == '/') return false;
@@ -716,7 +716,9 @@ public:
                     ec.clear();
                     fs::create_symlink(entry.original_symlink_target, entry.path, ec);
                 } else {
-                    (void)writeFileAtomic(entry.path, entry.original_content, entry.original_perms, temp_seq_);
+                    const auto restored =
+                        writeFileAtomic(entry.path, entry.original_content, entry.original_perms, temp_seq_);
+                    (void)restored;
                 }
             } else {
                 fs::remove(entry.path, ec);
@@ -725,9 +727,9 @@ public:
             ++stats.flushed_restored;
         }
 
-        for (auto it = created_dirs_.rbegin(); it != created_dirs_.rend(); ++it) {
+        for (const std::string& created_dir : std::ranges::reverse_view(created_dirs_)) {
             std::error_code ec;
-            fs::remove(*it, ec);
+            fs::remove(created_dir, ec);
         }
         created_dirs_.clear();
         entries_.clear();
@@ -765,12 +767,13 @@ private:
             if (parent == cursor) break;
             cursor = parent;
         }
-        for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
+        for (const std::string& missing_dir : std::ranges::reverse_view(missing)) {
             ec.clear();
-            if (!fs::create_directory(*it, ec) && ec) {
-                return std::unexpected("Could not create directory " + roots_.display(*it) + ": " + ec.message());
+            if (!fs::create_directory(missing_dir, ec) && ec) {
+                return std::unexpected("Could not create directory " + roots_.display(missing_dir) + ": " +
+                                       ec.message());
             }
-            created_dirs_.push_back(*it);
+            created_dirs_.push_back(missing_dir);
         }
         return {};
     }
@@ -908,8 +911,7 @@ std::expected<ApplyEditsOutcome, std::string> applyEditSpecs(const std::string_v
         }
         const auto [spec_added, spec_removed] = countDiffLines(spec.old_text, spec.new_text);
         if (spec.replace_all) {
-            const bool single_line =
-                spec.old_text.find('\n') == std::string::npos && spec.new_text.find('\n') == std::string::npos;
+            const bool single_line = !spec.old_text.contains('\n') && !spec.new_text.contains('\n');
             std::size_t last_line_key = std::string::npos;
             std::string next;
             next.reserve(current.size());
@@ -1053,6 +1055,9 @@ std::expected<TargetSelection, std::string> resolveTargetPaths(const std::string
         return TargetSelection{.paths = std::move(globbed.paths), .multi = true};
     }
 
+    if (!*files_from) {
+        return std::unexpected("Missing target ('path', 'paths', 'glob', or 'files_from')");
+    }
     const std::vector<std::string>* found = findFileList(named_files, **files_from);
     if (found == nullptr) return std::unexpected("Unknown files_from reference '" + **files_from + "'");
     return TargetSelection{.paths = *found, .multi = true};
@@ -1115,10 +1120,11 @@ std::expected<ShellRunResult, std::string> runShellCommand(const std::string& co
         (void)::setpgid(0, 0);
         sigset_t empty{};
         sigemptyset(&empty);
-        (void)::sigprocmask(SIG_SETMASK, &empty, nullptr);
+        (void)pthread_sigmask(SIG_SETMASK, &empty, nullptr);
         (void)::signal(SIGPIPE, SIG_DFL);
 
         ::close(pipe_fds[0]);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): POSIX open() is variadic by specification.
         const int devnull = ::open("/dev/null", O_RDONLY);
         if (devnull >= 0) {
             (void)::dup2(devnull, STDIN_FILENO);
@@ -1133,7 +1139,11 @@ std::expected<ShellRunResult, std::string> runShellCommand(const std::string& co
             [[maybe_unused]] const ssize_t ignored = ::write(STDERR_FILENO, msg, std::strlen(msg));
             std::_Exit(126);
         }
-        ::execl("/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
+        std::string sh_arg0 = "sh";
+        std::string sh_flag = "-c";
+        std::string sh_cmd = command;
+        std::array<char*, 4> argv = {sh_arg0.data(), sh_flag.data(), sh_cmd.data(), nullptr};
+        ::execv("/bin/sh", argv.data());
         const char* msg = "codemode: failed to exec /bin/sh\n";
         [[maybe_unused]] const ssize_t ignored = ::write(STDERR_FILENO, msg, std::strlen(msg));
         std::_Exit(127);
@@ -1141,7 +1151,9 @@ std::expected<ShellRunResult, std::string> runShellCommand(const std::string& co
 
     ::close(pipe_fds[1]);
     const int fd = pipe_fds[0];
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): POSIX fcntl() is variadic by specification.
     const int flags = ::fcntl(fd, F_GETFL, 0);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): POSIX fcntl() is variadic by specification.
     if (flags >= 0) (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
     const auto deadline = start + std::chrono::milliseconds(timeout_ms);
@@ -1190,13 +1202,12 @@ std::expected<ShellRunResult, std::string> runShellCommand(const std::string& co
                         }
                         continue;
                     }
-                    if (n == 0) {
-                        pipe_open = false;
-                    } else if (errno != EAGAIN && errno != EINTR
+                    const bool would_block = errno == EAGAIN || errno == EINTR
 #if EWOULDBLOCK != EAGAIN
-                               && errno != EWOULDBLOCK
+                                             || errno == EWOULDBLOCK
 #endif
-                    ) {
+                        ;
+                    if (n == 0 || !would_block) {
                         pipe_open = false;
                     }
                     break;
@@ -1260,9 +1271,9 @@ public:
                                                        min_timeout_ms, max_timeout_ms);
         deadline_ = started_at_ + std::chrono::milliseconds(batch_timeout_ms);
 
-        if (auto blobs_member = json::findJsonMember(arguments_json, "blobs"); !blobs_member) {
-            return failBeforeOps(blobs_member.error());
-        } else if (*blobs_member && **blobs_member != "null") {
+        auto blobs_member = json::findJsonMember(arguments_json, "blobs");
+        if (!blobs_member) return failBeforeOps(blobs_member.error());
+        if (*blobs_member && **blobs_member != "null") {
             auto members = json::jsonObjectMembers(**blobs_member);
             if (!members) return failBeforeOps("Invalid 'blobs' object: " + members.error());
             for (const auto& [key, raw_val] : *members) {
@@ -1434,7 +1445,7 @@ private:
                 const std::size_t line_end = nl == std::string::npos ? text->size() : nl;
                 const std::size_t next_pos = nl == std::string::npos ? text->size() : nl + 1;
                 if (total_lines >= start_line && (!end_line || total_lines <= *end_line)) {
-                    std::string_view line(text->data() + pos, line_end - pos);
+                    std::string_view line = std::string_view(*text).substr(pos, line_end - pos);
                     if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
                     const std::string numbered = std::to_string(total_lines) + ": " + std::string(line) + "\n";
                     if (body.size() + numbered.size() > max_read_output_bytes) {
@@ -1642,7 +1653,7 @@ private:
                 candidates.push_back(base);
             } else {
                 std::string file_glob = (*glob_opt && !(*glob_opt)->empty()) ? **glob_opt : std::string("**/*");
-                if (file_glob.find('/') == std::string::npos) file_glob = "**/" + file_glob;
+                if (!file_glob.contains('/')) file_glob = "**/" + file_glob;
                 candidates = collectGlobPaths(roots_, staging_, base, file_glob).paths;
             }
         }
@@ -1665,13 +1676,12 @@ private:
                 const std::size_t line_end = nl == std::string::npos ? text->size() : nl;
                 const std::size_t next_pos = nl == std::string::npos ? text->size() : nl + 1;
 
-                std::string_view raw_line(text->data() + pos, line_end - pos);
+                std::string_view raw_line = std::string_view(*text).substr(pos, line_end - pos);
                 if (!raw_line.empty() && raw_line.back() == '\r') raw_line.remove_suffix(1);
 
                 bool hit = false;
                 if (fixed) {
-                    hit = icase ? (toLowerAscii(raw_line).find(needle) != std::string::npos)
-                                : (raw_line.find(needle) != std::string_view::npos);
+                    hit = icase ? toLowerAscii(raw_line).contains(needle) : raw_line.contains(needle);
                 } else {
                     const std::string line_copy(raw_line);
                     hit = regex.matches(line_copy);
@@ -1685,10 +1695,10 @@ private:
                     ++match_count;
                     body += rel + ":" + std::to_string(line_no) + ": ";
                     if (raw_line.size() > max_grep_line_chars) {
-                        body.append(raw_line.data(), max_grep_line_chars);
+                        body.append(raw_line.substr(0, max_grep_line_chars));
                         body += "...";
                     } else {
-                        body.append(raw_line.data(), raw_line.size());
+                        body.append(raw_line);
                     }
                     body += '\n';
                     if (match_count >= max_matches) {
@@ -1842,7 +1852,7 @@ std::string_view codeModeInstructions(const CodeMode mode) noexcept {
 
 std::string selfExecutablePath(const std::string_view argv0) {
     std::error_code ec;
-#if defined(__linux__)
+#ifdef __linux__
     std::array<char, 4096> buf{};
     const ssize_t len = ::readlink("/proc/self/exe", buf.data(), buf.size() - 1);
     if (len > 0) {
@@ -1851,7 +1861,7 @@ std::string selfExecutablePath(const std::string_view argv0) {
         if (resolved.ends_with(deleted_suffix)) resolved.resize(resolved.size() - deleted_suffix.size());
         return resolved;
     }
-#elif defined(__APPLE__)
+#elifdef __APPLE__
     std::uint32_t size = 0;
     (void)_NSGetExecutablePath(nullptr, &size);
     if (size > 0) {
@@ -1876,20 +1886,18 @@ std::string selfExecutablePath(const std::string_view argv0) {
 
 bool isCodeModeToolCall(const std::string_view title, const std::string_view raw_input) {
     const std::string lowered = toLowerAscii(title);
-    const bool name_matches = lowered == "execute" || lowered.find("codemode_execute") != std::string::npos ||
-                              lowered.find("codemode/execute") != std::string::npos || lowered.ends_with(" execute") ||
+    const bool name_matches = lowered == "execute" || lowered.contains("codemode_execute") ||
+                              lowered.contains("codemode/execute") || lowered.ends_with(" execute") ||
                               lowered.ends_with(" execute?");
     if (!raw_input.empty() && raw_input.front() == '{') {
         auto ops = json::findJsonMember(raw_input, "ops");
         if (ops && *ops && !(*ops)->empty() && (*ops)->front() == '[') {
-            if (name_matches || lowered.empty() || lowered.find("execute") != std::string::npos ||
-                lowered.find("codemode") != std::string::npos) {
+            if (name_matches || lowered.empty() || lowered.contains("execute") || lowered.contains("codemode")) {
                 return true;
             }
         }
     }
-    return lowered.find("codemode_execute") != std::string::npos ||
-           lowered.find("codemode/execute") != std::string::npos;
+    return lowered.contains("codemode_execute") || lowered.contains("codemode/execute");
 }
 
 std::string summarizeCodeModeInput(const std::string_view raw_input) {

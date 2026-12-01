@@ -203,7 +203,7 @@ std::expected<std::unique_ptr<AcpClient>, std::string> AcpClient::start(const Ac
         // SIGTERM during shutdown reaches it cleanly.
         sigset_t empty_mask{};
         sigemptyset(&empty_mask);
-        (void)sigprocmask(SIG_SETMASK, &empty_mask, nullptr);
+        (void)pthread_sigmask(SIG_SETMASK, &empty_mask, nullptr);
         struct sigaction default_action{};
         default_action.sa_handler = SIG_DFL;
         sigemptyset(&default_action.sa_mask);
@@ -333,7 +333,8 @@ void AcpClient::sendIncomingReply(const std::string_view raw_id,
         reply += '}';
     }
     reply += '}';
-    (void)writeLine(reply);
+    const auto sent = writeLine(reply);
+    (void)sent;
 }
 
 void AcpClient::readerLoop() {
@@ -512,14 +513,14 @@ std::expected<void, std::string> AcpClient::writeLine(const std::string_view lin
     framed.append(line);
     framed.push_back('\n');
 
-    std::size_t written = 0;
-    while (written < framed.size()) {
-        const ssize_t count = ::write(stdin_fd_, framed.data() + written, framed.size() - written);
+    std::string_view remaining(framed);
+    while (!remaining.empty()) {
+        const ssize_t count = ::write(stdin_fd_, remaining.data(), remaining.size());
         if (count < 0) {
             if (errno == EINTR) continue;
             return std::unexpected(systemError("Could not write to ACP subprocess"));
         }
-        written += static_cast<std::size_t>(count);
+        remaining.remove_prefix(static_cast<std::size_t>(count));
     }
     return {};
 }

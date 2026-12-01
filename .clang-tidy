@@ -52,7 +52,11 @@ Checks: >
   -readability-trailing-comma,
   -modernize-use-scoped-lock,
   -misc-multiple-inheritance,
-  -clang-analyzer-security.ArrayBound
+  -clang-analyzer-security.ArrayBound,
+  -bugprone-signed-bitwise,
+  -readability-function-cognitive-complexity,
+  -bugprone-easily-swappable-parameters,
+  -misc-include-cleaner
 WarningsAsErrors: ''
 # Vendored headers are included with -isystem, so they are skipped as system
 # headers; every other header is linted.

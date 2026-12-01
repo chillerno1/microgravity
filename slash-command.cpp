@@ -160,8 +160,12 @@ public:
             for (const ConfigChoice& choice : agent.modes) {
                 const bool current = choice.value == agent.mode;
                 if (current) picker.selected = picker.options.size();
-                std::string desc = !choice.description.empty() ? choice.description
-                                                               : (choice.label != choice.value ? choice.label : "");
+                std::string desc;
+                if (!choice.description.empty()) {
+                    desc = choice.description;
+                } else if (choice.label != choice.value) {
+                    desc = choice.label;
+                }
                 if (current) {
                     if (desc.empty()) {
                         desc = "current";
