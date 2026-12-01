@@ -27,7 +27,64 @@ $cancelled_sessions = {}
 $pending_client_responses = {}
 $next_server_req_id = 100
 $session_mcp_servers = []
+$session_cwd = Dir.pwd
+$session_system_prompt = ""
 $errors = []
+
+def swarm_member_name(mcp_servers)
+  sw = mcp_servers.find { |s| s["name"] == "swarm" }
+  return nil if sw.nil?
+
+  args = sw["args"] || []
+  idx = args.index("--member")
+  idx ? args[idx + 1] : nil
+end
+
+def with_swarm_mcp(mcp_servers)
+  sw = mcp_servers.find { |s| s["name"] == "swarm" }
+  raise "missing swarm mcpServer" if sw.nil?
+
+  Open3.popen2(sw["command"], *(sw["args"] || [])) do |stdin, stdout, wait_thr|
+    req_id = 0
+    call = lambda do |method, params = {}|
+      req_id += 1
+      stdin.puts(JSON.generate({ jsonrpc: "2.0", id: req_id, method: method, params: params }))
+      stdin.flush
+      line = stdout.gets
+      raise "EOF from mcp-swarm on #{method}" if line.nil?
+
+      JSON.parse(line)
+    end
+    init = call.call("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "mock-acp", version: "1.0" },
+    })
+    record_error("mcp-swarm initialize failed: #{init.inspect}") unless init.dig("result", "capabilities", "tools")
+    stdin.puts(JSON.generate({ jsonrpc: "2.0", method: "notifications/initialized" }))
+    stdin.flush
+    tool = lambda do |name, arguments = {}|
+      resp = call.call("tools/call", { name: name, arguments: arguments })
+      {
+        ok: resp.dig("result", "isError") == false,
+        text: resp.dig("result", "content", 0, "text").to_s,
+        raw: resp,
+      }
+    end
+    begin
+      yield call, tool
+    ensure
+      stdin.close unless stdin.closed?
+      wait_thr.value
+    end
+  end
+end
+
+def run_git_checked(dir, *args)
+  out, status = Open3.capture2e("git", "-C", dir, *args)
+  record_error("git #{args.join(' ')} failed in #{dir}: #{out}") unless status.success?
+  out
+end
 
 def record_error(msg)
   $errors << msg
@@ -506,6 +563,184 @@ def handle_prompt(id, params)
     })
     send_result(id, { stopReason: "end_turn" })
 
+  when "swarm-e2e"
+    member = swarm_member_name($session_mcp_servers)
+    if member.nil?
+      record_error("swarm-e2e: missing swarm mcpServer: #{$session_mcp_servers.inspect}")
+      send_result(id, { stopReason: "end_turn" })
+      return
+    end
+    if member == "coordinator"
+      cm = $session_mcp_servers.find { |s| s["name"] == "codemode" }
+      record_error("swarm-e2e coordinator missing codemode mcpServer") if cm.nil?
+      record_error("swarm-e2e coordinator missing instructions") unless $session_system_prompt.include?("Swarm mode is active")
+      with_swarm_mcp($session_mcp_servers) do |rpc, tool|
+        listed = rpc.call("tools/list", {})
+        names = (listed.dig("result", "tools") || []).map { |t| t["name"] }.sort
+        expected_tools = %w[swarm_kill swarm_merge swarm_post swarm_read swarm_spawn swarm_wait]
+        record_error("coordinator tools mismatch: #{names.inspect}") unless names == expected_tools
+
+        s1 = tool.call("swarm_spawn", { name: "w1", workspace: "worktree", brief: "Write feature.txt" })
+        record_error("spawn w1 failed: #{s1.inspect}") unless s1[:ok]
+        s2 = tool.call("swarm_spawn", { name: "w2", workspace: "inherit", brief: "Summarize repo" })
+        record_error("spawn w2 failed: #{s2.inspect}") unless s2[:ok]
+        s3 = tool.call("swarm_spawn", { name: "w3", workspace: "inherit", brief: "Over cap" })
+        record_error("spawn w3 should fail max_workers cap: #{s3.inspect}") if s3[:ok]
+
+        w_all = tool.call("swarm_wait", { all: true, timeout_ms: 15000 })
+        record_error("swarm_wait(all) failed: #{w_all.inspect}") unless w_all[:ok]
+
+        p1 = tool.call("swarm_post", { to: "@w1", message: "append line two" })
+        record_error("swarm_post to @w1 failed: #{p1.inspect}") unless p1[:ok] && p1[:text].include?("woke: w1")
+
+        w_one = tool.call("swarm_wait", { names: ["w1"], all: true, timeout_ms: 15000 })
+        record_error("swarm_wait(w1) failed: #{w_one.inspect}") unless w_one[:ok]
+
+        board = tool.call("swarm_read", { since: 0, limit: 30 })
+        record_error("board missing w1 post: #{board[:text]}") unless board[:text].include?("w1 wrote feature.txt")
+        record_error("board missing w2 auto-post: #{board[:text]}") unless board[:text].include?("w2 auto-posted summary")
+
+        merged = tool.call("swarm_merge", { name: "w1", strategy: "merge", auto_commit_worker: true, kill_after: true })
+        record_error("swarm_merge w1 failed: #{merged.inspect}") unless merged[:ok] && merged[:text].include?("Merged 'w1'")
+
+        killed = tool.call("swarm_kill", { name: "all" })
+        record_error("swarm_kill all failed: #{killed.inspect}") unless killed[:ok]
+      end
+      send_session_update(session_id, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Swarm e2e complete" },
+      })
+      send_result(id, { stopReason: "end_turn" })
+    elsif member == "w1"
+      if turn_num == 1
+        cm = $session_mcp_servers.find { |s| s["name"] == "codemode" }
+        record_error("w1 missing codemode mcpServer") if cm.nil?
+        # Verify worker auto-approves permissions without stalling.
+        perm = call_client("session/request_permission", {
+          sessionId: session_id,
+          toolCall: { toolCallId: "w1_perm", title: "Write feature.txt", kind: "edit", rawInput: { path: "feature.txt" } },
+          options: [
+            { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+            { optionId: "reject-once", name: "Deny", kind: "reject_once" },
+          ],
+        })
+        chosen = perm.dig("result", "outcome", "optionId")
+        record_error("w1 expected auto-approve allow-once, got #{perm.inspect}") unless chosen == "allow-once"
+
+        File.write(File.join($session_cwd, "feature.txt"), "line one\n")
+        with_swarm_mcp($session_mcp_servers) do |rpc, tool|
+          listed = rpc.call("tools/list", {})
+          names = (listed.dig("result", "tools") || []).map { |t| t["name"] }.sort
+          record_error("worker tools mismatch: #{names.inspect}") unless names == %w[swarm_post swarm_read]
+          posted = tool.call("swarm_post", { to: "@coordinator", message: "w1 wrote feature.txt" })
+          record_error("w1 swarm_post failed: #{posted.inspect}") unless posted[:ok]
+        end
+        send_session_update(session_id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "w1 turn 1 done" } })
+        send_result(id, { stopReason: "end_turn" })
+      else
+        File.open(File.join($session_cwd, "feature.txt"), "a") { |f| f.write("line two\n") }
+        with_swarm_mcp($session_mcp_servers) do |_rpc, tool|
+          tool.call("swarm_post", { to: "@coordinator", message: "w1 appended line two" })
+        end
+        send_session_update(session_id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "w1 turn 2 done" } })
+        send_result(id, { stopReason: "end_turn" })
+      end
+    elsif member == "w2"
+      # Reply without calling swarm_post to verify automatic board post to @coordinator.
+      send_session_update(session_id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "w2 auto-posted summary" } })
+      send_result(id, { stopReason: "end_turn" })
+    else
+      record_error("swarm-e2e unexpected member: #{member}")
+      send_result(id, { stopReason: "end_turn" })
+    end
+
+  when "swarm-merge-strategies"
+    member = swarm_member_name($session_mcp_servers)
+    if member == "coordinator"
+      with_swarm_mcp($session_mcp_servers) do |_rpc, tool|
+        s_ff = tool.call("swarm_spawn", { name: "ffw", workspace: "worktree", brief: "Commit ff.txt" })
+        record_error("spawn ffw failed: #{s_ff.inspect}") unless s_ff[:ok]
+        tool.call("swarm_wait", { names: ["ffw"], all: true, timeout_ms: 15000 })
+        m_ff = tool.call("swarm_merge", { name: "ffw", strategy: "ff", kill_after: true })
+        record_error("ff merge failed: #{m_ff.inspect}") unless m_ff[:ok]
+
+        s_sq = tool.call("swarm_spawn", { name: "sqw", workspace: "worktree", brief: "Two commits on squash.txt" })
+        record_error("spawn sqw failed: #{s_sq.inspect}") unless s_sq[:ok]
+        tool.call("swarm_wait", { names: ["sqw"], all: true, timeout_ms: 15000 })
+        m_sq = tool.call("swarm_merge", { name: "sqw", strategy: "squash", commit_message: "squashed feature", kill_after: true })
+        record_error("squash merge failed: #{m_sq.inspect}") unless m_sq[:ok]
+
+        s_cf = tool.call("swarm_spawn", { name: "conflictw", workspace: "worktree", brief: "Conflict shared.txt" })
+        record_error("spawn conflictw failed: #{s_cf.inspect}") unless s_cf[:ok]
+        tool.call("swarm_wait", { names: ["conflictw"], all: true, timeout_ms: 15000 })
+
+        # Diverge main on shared.txt before attempting merge.
+        File.write(File.join($session_cwd, "shared.txt"), "from main\n")
+        run_git_checked($session_cwd, "add", "shared.txt")
+        run_git_checked($session_cwd, "-c", "user.name=Test", "-c", "user.email=t@t", "commit", "-m", "main edit")
+
+        m_cf = tool.call("swarm_merge", { name: "conflictw", strategy: "merge" })
+        record_error("conflict merge should fail: #{m_cf.inspect}") if m_cf[:ok]
+        record_error("conflict message unexpected: #{m_cf[:text]}") unless m_cf[:text].include?("left clean")
+
+        k_cf = tool.call("swarm_kill", { name: "conflictw", delete_branch: true })
+        record_error("kill conflictw failed: #{k_cf.inspect}") unless k_cf[:ok]
+      end
+      send_session_update(session_id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Merge strategies verified" } })
+      send_result(id, { stopReason: "end_turn" })
+    elsif member == "ffw"
+      File.write(File.join($session_cwd, "ff.txt"), "fast-forward ok\n")
+      run_git_checked($session_cwd, "add", "ff.txt")
+      run_git_checked($session_cwd, "-c", "user.name=Test", "-c", "user.email=t@t", "commit", "-m", "ff commit")
+      send_session_update(session_id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ffw done" } })
+      send_result(id, { stopReason: "end_turn" })
+    elsif member == "sqw"
+      File.write(File.join($session_cwd, "squash.txt"), "part 1\n")
+      run_git_checked($session_cwd, "add", "squash.txt")
+      run_git_checked($session_cwd, "-c", "user.name=Test", "-c", "user.email=t@t", "commit", "-m", "sq 1")
+      File.open(File.join($session_cwd, "squash.txt"), "a") { |f| f.write("part 2\n") }
+      run_git_checked($session_cwd, "add", "squash.txt")
+      run_git_checked($session_cwd, "-c", "user.name=Test", "-c", "user.email=t@t", "commit", "-m", "sq 2")
+      send_session_update(session_id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "sqw done" } })
+      send_result(id, { stopReason: "end_turn" })
+    elsif member == "conflictw"
+      File.write(File.join($session_cwd, "shared.txt"), "from conflict worker\n")
+      run_git_checked($session_cwd, "add", "shared.txt")
+      run_git_checked($session_cwd, "-c", "user.name=Test", "-c", "user.email=t@t", "commit", "-m", "conflict edit")
+      send_session_update(session_id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "conflictw done" } })
+      send_result(id, { stopReason: "end_turn" })
+    else
+      record_error("swarm-merge-strategies unexpected member: #{member}")
+      send_result(id, { stopReason: "end_turn" })
+    end
+
+  when "swarm-ui"
+    member = swarm_member_name($session_mcp_servers)
+    if member == "coordinator"
+      with_swarm_mcp($session_mcp_servers) do |_rpc, tool|
+        s = tool.call("swarm_spawn", { name: "alpha", workspace: "inherit", brief: "Report status" })
+        record_error("swarm-ui spawn alpha failed: #{s.inspect}") unless s[:ok]
+        w = tool.call("swarm_wait", { names: ["alpha"], all: true, timeout_ms: 15000 })
+        record_error("swarm-ui wait alpha failed: #{w.inspect}") unless w[:ok]
+      end
+      send_session_update(session_id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Coordinator spawned alpha" } })
+      send_result(id, { stopReason: "end_turn" })
+    elsif member == "alpha"
+      if turn_num == 1
+        with_swarm_mcp($session_mcp_servers) do |_rpc, tool|
+          tool.call("swarm_post", { to: "@coordinator", message: "alpha board hello" })
+        end
+        send_session_update(session_id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Alpha worker reporting in" } })
+        send_result(id, { stopReason: "end_turn" })
+      else
+        send_session_update(session_id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Alpha follow-up done" } })
+        send_result(id, { stopReason: "end_turn" })
+      end
+    else
+      send_session_update(session_id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "No swarm yet" } })
+      send_result(id, { stopReason: "end_turn" })
+    end
+
   when "crash"
     STDERR.puts("mock-acp-agent: simulated crash")
     exit 1
@@ -587,6 +822,8 @@ STDIN.each_line do |raw|
       next
     end
     $session_mcp_servers = params["mcpServers"] || []
+    $session_cwd = params["cwd"].to_s unless params["cwd"].to_s.empty?
+    $session_system_prompt = params.dig("_meta", "antigravity", "systemPrompt", "append").to_s
     if SCENARIO == "system-prompt-append"
       appended = params.dig("_meta", "antigravity", "systemPrompt", "append")
       expected = File.read(File.join(MOCK_DIR, "expected-instructions.txt"))

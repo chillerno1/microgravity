@@ -10,7 +10,9 @@ microgravity list [--remote]
 microgravity show ID
 microgravity [OPTIONS] resume ID [PROMPT]
 microgravity [OPTIONS] serve [resume ID]
+microgravity [OPTIONS] swarm [PROMPT]
 microgravity mcp-codemode [--cwd DIR] [--add-dir DIR]
+microgravity mcp-swarm --socket PATH --member NAME
 microgravity [OPTIONS]
 microgravity [OPTIONS] PROMPT
 ```
@@ -24,7 +26,9 @@ microgravity [OPTIONS] PROMPT
 - `show ID`: prints the saved user messages, tool calls, tool outputs, and assistant replies from a local conversation file.
 - `resume ID [PROMPT]`: resumes an Antigravity session via ACP `session/resume` (falling back to `session/load`). Restores the saved working directory and model when a local mirror exists, or resumes a remote-only Antigravity session ID directly.
 - `serve [resume ID]`: speaks newline-delimited JSON commands on stdin and events on stdout.
+- `swarm [PROMPT]`: shorthand for `--swarm`, starting MicroGravity with the built-in Swarm coordinator MCP server enabled (interactive TUI if `PROMPT` is omitted, headless one-shot if provided).
 - `mcp-codemode [--cwd DIR] [--add-dir DIR] [--max-ops N] [--timeout-ms N]`: runs MicroGravity's built-in Code Mode stdio MCP server exposing the batched `execute` tool (spawned automatically by ACP sessions, and also usable standalone).
+- `mcp-swarm --socket PATH --member NAME`: thin stdio MCP bridge connecting an ACP session to MicroGravity's in-process `SwarmManager` over its private `AF_UNIX` socket.
 
 ## Options
 
@@ -35,6 +39,8 @@ microgravity [OPTIONS] PROMPT
 | `--mode MODE` | Select the execution mode (`default`, `auto_edit`, `plan`, `yolo`) |
 | `--codemode MODE` | Built-in Code Mode policy: `soft` (default), `strict` (also disables native `edit_file`/`write_file`/`run_command`), or `off` |
 | `--no-codemode` | Disable built-in Code Mode (same as `--codemode off`) |
+| `--swarm` | Enable built-in Swarm coordinator MCP (`swarm_spawn`, `swarm_post`, `swarm_read`, `swarm_wait`, `swarm_merge`, `swarm_kill`) |
+| `--max-workers N` | Maximum concurrent swarm workers (`1`–`8`, default `4`) |
 | `--yolo` | Auto-approve ACP tool permission requests |
 | `--dangerously-skip-permissions` | Auto-approve permissions and pass `--dangerously-skip-permissions` to `agy acp` |
 | `--sandbox` | Pass `--sandbox` to `agy acp` |

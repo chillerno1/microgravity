@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "api.h"
+#include "swarm.h"
 
 namespace microgravity {
 
@@ -53,12 +54,27 @@ struct UpdateApi {
     std::function<std::expected<std::string, std::string>(GravityApi&)> apply;
 };
 
-using CommandEffect = std::variant<ShowNotice, ShowError, ResetConversation, Quit, OpenPicker, UpdateApi>;
+struct StartSwarm {
+    std::string goal;
+};
+
+struct SelectSwarmView {
+    std::string target;
+};
+
+struct KillSwarmWorker {
+    std::string target;
+};
+
+using CommandEffect = std::variant<ShowNotice, ShowError, ResetConversation, Quit, OpenPicker, UpdateApi, StartSwarm,
+                                   SelectSwarmView, KillSwarmWorker>;
 
 // The facts a command may read. `agent` is empty while a turn is running.
 struct CommandSnapshot {
     bool turn_running = false;
     std::optional<GravityApiStatus> agent;
+    std::optional<SwarmSnapshot> swarm;
+    std::string active_view = "coordinator";
 };
 
 class SlashCommand {

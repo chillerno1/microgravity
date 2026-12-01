@@ -21,13 +21,14 @@ flowchart TB
         main["main.cpp<br/>CLI parsing, subcommands, serve"]
     end
     subgraph frontends["Front ends"]
-        ui["ui.cpp<br/>interactive TUI & permission modal"]
-        slash["slash-command.cpp<br/>/model /effort /mode /new /status /quit"]
+        ui["ui.cpp<br/>interactive TUI, Swarm strip & permission modal"]
+        slash["slash-command.cpp<br/>/model /effort /mode /new /swarm /board /view /kill /status /quit"]
     end
     subgraph core["ACP core"]
         api["api.cpp — GravityApi<br/>session lifecycle, updates, permissions"]
         acp["acp-client.cpp — AcpClient<br/>POSIX subprocess & JSON-RPC 2.0 stdio"]
         codemode["codemode.cpp<br/>self-hosted MCP batch executor & staging"]
+        swarm["swarm.cpp — SwarmManager<br/>coordinator/workers, AF_UNIX IPC, git worktrees"]
         events["event-emitter.cpp"]
         conversation["conversation.cpp<br/>local JSONL mirror"]
         items["response-item.cpp"]
@@ -38,16 +39,17 @@ flowchart TB
         render["markdown · styled-text<br/>shell-highlight · termbox"]
     end
 
-    main --> ui & api & codemode & conversation & slash
-    ui --> api & render & slash
-    slash --> api & codemode
+    main --> ui & api & codemode & swarm & conversation & slash
+    ui --> api & swarm & render & slash
+    slash --> api & codemode & swarm
     api --> acp & codemode & events & conversation & items & edit & json
+    swarm --> api & codemode & events & conversation & json
     codemode --> edit & json
     acp --> json
     conversation & items --> json
 ```
 
-## Self-Hosted Code Mode MCP
+## Self-Hosted Code Mode & Swarm MCP
 
 When Code Mode is active (`soft` or `strict`), `GravityApi` passes the running
 `microgravity` binary itself (`selfExecutablePath()`) in ACP `session/new`,
@@ -61,6 +63,24 @@ When Code Mode is active (`soft` or `strict`), `GravityApi` passes the running
   and transactional rollback on failure.
 - `api.cpp` and `ui.cpp` recognize Code Mode tool calls to summarize batch ops
   in permission prompts and render compact collapsible `Execute` trees in the TUI.
+
+When Swarm mode is enabled (`--swarm`, `microgravity swarm`, or `/swarm`),
+`SwarmManager` opens a private `AF_UNIX` `SOCK_STREAM` (`chmod 0600`) and
+attaches `microgravity mcp-swarm --socket <path> --member <name>` as an extra
+stdio MCP server:
+
+- The coordinator receives `swarm_spawn`, `swarm_post`, `swarm_read`,
+  `swarm_wait`, `swarm_merge`, and `swarm_kill`; spawned workers receive
+  `swarm_post` and `swarm_read`.
+- Each worker runs its own in-process `GravityApi` + `agy acp` session with
+  `auto_approve_permissions = true` and Code Mode scoped to either the shared
+  repo root (`workspace: "inherit"`) or an isolated `git worktree` branch
+  (`swarm/<id>/<name>`).
+- `swarm_merge` lands a finished worker branch cleanly (`merge`, `ff`, or
+  `squash`), auto-committing clean worker edits when requested and rolling back
+  automatically on conflicts so the main checkout stays clean.
+- The shared board is persisted as append-only JSONL under
+  `$MICROGRAVITY_HOME/swarms/<id>/board.jsonl`.
 
 ## Process and Thread Model
 

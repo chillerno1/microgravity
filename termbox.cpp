@@ -25,7 +25,9 @@ int extractMetaComposerKey(tb_event* event, std::size_t* consumed) {
     }
 
     const auto key = static_cast<unsigned char>(input[1]);
-    if (key != 'b' && key != 'B' && key != 'f' && key != 'F' && key != TB_KEY_BACKSPACE && key != TB_KEY_BACKSPACE2) {
+    const bool is_digit = key >= '0' && key <= '9';
+    if (!is_digit && key != 'b' && key != 'B' && key != 'f' && key != 'F' && key != TB_KEY_BACKSPACE &&
+        key != TB_KEY_BACKSPACE2) {
         return TB_ERR;
     }
 

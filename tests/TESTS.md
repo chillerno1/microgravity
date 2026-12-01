@@ -40,3 +40,4 @@ drive the real termbox2 frontend inside a Ruby PTY.
 | `011-slash-commands.sh` | `/status`, `/effort`, `/model`, `/new`, `/quit`, and persisted model resume |
 | `012-serve.sh` | JSON-lines `serve` protocol, permission bridge, edit hunks, and `interrupt` + resume |
 | `013-codemode.sh` | Built-in `mcp-codemode` stdio MCP server (`blobs`, atomic staging & rollback, `glob`/`grep`/`as`/`files_from` pipelines, workspace & symlink confinement, shell timeouts), ACP end-to-end injection, `soft`/`strict`/`off` modes, and TUI `Execute` tree rendering |
+| `014-swarm.sh` | Built-in Swarm (`mcp-swarm` validation, worktree + inherit worker spawning, auto-approved worker permissions, `--max-workers` cap, `swarm_wait`, `swarm_post` wakeup, auto-post, `swarm_merge` `merge`/`ff`/`squash` + conflict auto-abort, `swarm_kill` worktree cleanup, `board.jsonl`, and TUI Swarm strip / `Alt+0..9` / `/swarm` / `/kill`) |

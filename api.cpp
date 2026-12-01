@@ -603,21 +603,38 @@ std::string GravityApi::buildSessionSetupParams(const std::optional<std::string_
     params += R"("cwd":)";
     json::appendJsonString(params, cwd);
 
+    params += R"(,"mcpServers":[)";
+    bool first_mcp = true;
+    const auto append_mcp = [&](const std::string_view name, const std::string_view command,
+                                const std::vector<std::string>& args) {
+        if (!first_mcp) params += ',';
+        first_mcp = false;
+        params += R"({"name":)";
+        json::appendJsonString(params, name);
+        params += R"(,"command":)";
+        json::appendJsonString(params, command);
+        params += R"(,"args":[)";
+        for (std::size_t idx = 0; idx < args.size(); ++idx) {
+            if (idx != 0) params += ',';
+            json::appendJsonString(params, args[idx]);
+        }
+        params += R"(],"env":[]})";
+    };
     if (config_.code_mode != CodeMode::Off) {
         const std::string command =
             config_.code_mode_command.empty() ? selfExecutablePath() : config_.code_mode_command;
-        params += R"(,"mcpServers":[{"name":"codemode","command":)";
-        json::appendJsonString(params, command);
-        params += R"(,"args":["mcp-codemode","--cwd",)";
-        json::appendJsonString(params, cwd);
+        std::vector<std::string> args = {"mcp-codemode", "--cwd", cwd};
         for (const std::string& extra : config_.additional_directories) {
-            params += R"(,"--add-dir",)";
-            json::appendJsonString(params, extra);
+            args.emplace_back("--add-dir");
+            args.push_back(extra);
         }
-        params += R"(],"env":[]}])";
-    } else {
-        params += R"(,"mcpServers":[])";
+        append_mcp("codemode", command, args);
     }
+    for (const McpStdioServerConfig& server : config_.extra_mcp_servers) {
+        if (server.name.empty() || server.command.empty()) continue;
+        append_mcp(server.name, server.command, server.args);
+    }
+    params += ']';
 
     AgentCapabilities caps;
     {
@@ -635,14 +652,16 @@ std::string GravityApi::buildSessionSetupParams(const std::optional<std::string_
     }
 
     std::string combined_append = config_.system_prompt_append;
-    const std::string_view codemode_prompt = codeModeInstructions(config_.code_mode);
-    if (!codemode_prompt.empty()) {
+    const auto append_block = [&](const std::string_view block) {
+        if (block.empty()) return;
         while (!combined_append.empty() && (combined_append.back() == '\n' || combined_append.back() == '\r')) {
             combined_append.pop_back();
         }
         if (!combined_append.empty()) combined_append += "\n\n";
-        combined_append += codemode_prompt;
-    }
+        combined_append += block;
+    };
+    append_block(codeModeInstructions(config_.code_mode));
+    append_block(config_.extra_system_prompt);
 
     const bool send_prompt = caps.system_prompt_append && !combined_append.empty();
     const bool send_disabled = config_.code_mode == CodeMode::Strict;
@@ -1546,6 +1565,21 @@ std::expected<void, std::string> GravityApi::resetConversation() {
     }
 
     return initializeConversation();
+}
+
+std::expected<void, std::string> GravityApi::setExtraMcpServers(std::vector<McpStdioServerConfig> servers,
+                                                                std::string extra_system_prompt) {
+    {
+        const std::lock_guard lock(turn_mutex_);
+        if (turn_running_) return std::unexpected("Cannot reconfigure MCP servers while a turn is running");
+        if (shutdown_requested_) return std::unexpected("Antigravity session is shutting down");
+    }
+    config_.extra_mcp_servers = std::move(servers);
+    config_.extra_system_prompt = std::move(extra_system_prompt);
+    if (!conversation_initialized_) {
+        return {};
+    }
+    return resetConversation();
 }
 
 std::expected<GravityApiStatus, std::string> GravityApi::status() const {

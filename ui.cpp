@@ -38,6 +38,7 @@
 #include "shell-highlight.h"
 #include "slash-command.h"
 #include "styled-text.h"
+#include "swarm.h"
 #include "terminal.h"
 
 namespace {
@@ -107,8 +108,19 @@ struct PermissionPrompt {
     std::size_t selected = 0;
 };
 
+struct WorkerPane {
+    std::string name;
+    std::deque<UiEntry> transcript;
+    std::size_t transcript_bytes = 0;
+    std::size_t scroll = 0;
+};
+
 struct UiState {
     std::deque<UiEntry> transcript;
+    std::vector<WorkerPane> worker_panes;
+    std::optional<microgravity::SwarmSnapshot> swarm_snapshot;
+    std::string active_view = "coordinator";
+    std::size_t board_scroll = 0;
     std::vector<std::pair<std::string, std::string>> pending_pastes;
     std::string input;
     std::string paste;
@@ -127,7 +139,9 @@ struct UiState {
     std::size_t transcript_bytes = 0;
     std::size_t scroll = 0;
     std::chrono::steady_clock::time_point turn_started_at;
+    std::chrono::steady_clock::time_point ui_started_at = std::chrono::steady_clock::now();
     int working_row = -1;
+    int swarm_bar_row = -1;
     bool tool_output_expanded = false;
     bool pasting = false;
     bool dirty = true;
@@ -245,6 +259,73 @@ private:
     std::atomic<bool> dropped_event_ = false;
 };
 
+struct WorkerEventItem {
+    std::string worker;
+    microgravity::GravityEvent event;
+};
+
+class PendingWorkerEvents {
+public:
+    void push(const std::string_view worker, const microgravity::GravityEvent& event) noexcept {
+        try {
+            std::string text;
+            if (event.type != microgravity::GravityEventType::TurnCompleted) {
+                const bool is_tool_event = event.type == microgravity::GravityEventType::ToolStarted ||
+                                           event.type == microgravity::GravityEventType::ToolFinished;
+                const std::size_t length =
+                    is_tool_event ? std::min(event.text.size(), maximum_tool_preview_bytes) : event.text.size();
+                text.assign(event.text, 0, length);
+                if (length != event.text.size()) {
+                    text += "\n[output truncated in UI]";
+                }
+            }
+            microgravity::GravityEvent copy{
+                .type = event.type,
+                .turn_id = event.turn_id,
+                .call_id = event.call_id,
+                .tool_name = event.tool_name,
+                .text = std::move(text),
+                .edit = event.edit,
+                .succeeded = event.succeeded,
+            };
+
+            const std::lock_guard lock(mutex_);
+            if ((copy.type == microgravity::GravityEventType::TextDelta ||
+                 copy.type == microgravity::GravityEventType::ThoughtDelta) &&
+                !events_.empty() && events_.back().worker == worker && events_.back().event.type == copy.type &&
+                events_.back().event.turn_id == copy.turn_id) {
+                events_.back().event.text += copy.text;
+                return;
+            }
+            events_.push_back({.worker = std::string(worker), .event = std::move(copy)});
+        } catch (...) {
+            state_dirty_.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    void markStateDirty() noexcept { state_dirty_.store(true, std::memory_order_relaxed); }
+
+    bool takeStateDirty() noexcept { return state_dirty_.exchange(false, std::memory_order_relaxed); }
+
+    std::vector<WorkerEventItem> take() {
+        std::vector<WorkerEventItem> result;
+        const std::lock_guard lock(mutex_);
+        result.swap(events_);
+        return result;
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<WorkerEventItem> events_;
+    std::atomic<bool> state_dirty_{false};
+};
+
+struct SwarmUiRuntime {
+    std::unique_ptr<microgravity::SwarmManager> manager;
+    PendingWorkerEvents pending_events;
+    std::size_t max_workers = 4;
+};
+
 struct TerminalGuard {
     TerminalGuard() = default;
     TerminalGuard(const TerminalGuard&) = delete;
@@ -283,44 +364,203 @@ std::size_t entryBytes(const UiEntry& entry) {
            editBytes(entry.edit);
 }
 
-void trimTranscript(UiState& state) {
-    while (state.transcript_bytes > maximum_transcript_bytes && state.transcript.size() > 1) {
-        state.transcript_bytes -= entryBytes(state.transcript.front());
-        state.transcript.pop_front();
+void trimBuffer(std::deque<UiEntry>& transcript, std::size_t& transcript_bytes) {
+    while (transcript_bytes > maximum_transcript_bytes && transcript.size() > 1) {
+        transcript_bytes -= entryBytes(transcript.front());
+        transcript.pop_front();
     }
 }
 
-UiEntry& addEntry(UiState& state, UiEntry entry) {
-    state.transcript_bytes += entryBytes(entry);
-    state.transcript.push_back(std::move(entry));
-    trimTranscript(state);
-    return state.transcript.back();
+UiEntry& addBufferEntry(std::deque<UiEntry>& transcript, std::size_t& transcript_bytes, UiEntry entry) {
+    transcript_bytes += entryBytes(entry);
+    transcript.push_back(std::move(entry));
+    trimBuffer(transcript, transcript_bytes);
+    return transcript.back();
 }
 
-void replaceEntryOutput(UiState& state, UiEntry& entry, std::string output) {
-    state.transcript_bytes -= entry.output.size();
+void replaceBufferOutput(std::size_t& transcript_bytes, UiEntry& entry, std::string output) {
+    transcript_bytes -= entry.output.size();
     entry.output = std::move(output);
-    state.transcript_bytes += entry.output.size();
+    transcript_bytes += entry.output.size();
 }
 
-void replaceEntryEdit(UiState& state, UiEntry& entry, std::shared_ptr<const microgravity::EditResult> edit) {
-    state.transcript_bytes -= editBytes(entry.edit);
+void replaceBufferEdit(std::size_t& transcript_bytes, UiEntry& entry,
+                       std::shared_ptr<const microgravity::EditResult> edit) {
+    transcript_bytes -= editBytes(entry.edit);
     entry.edit = std::move(edit);
-    state.transcript_bytes += editBytes(entry.edit);
+    transcript_bytes += editBytes(entry.edit);
 }
 
-void appendEntryText(UiState& state, UiEntry& entry, const std::string_view text) {
+void appendBufferText(std::size_t& transcript_bytes, UiEntry& entry, const std::string_view text) {
     entry.text.append(text);
-    state.transcript_bytes += text.size();
+    transcript_bytes += text.size();
 }
 
-UiEntry* findToolEntry(UiState& state, const std::string_view call_id) {
-    for (auto& entry : std::ranges::reverse_view(state.transcript)) {
+UiEntry* findBufferToolEntry(std::deque<UiEntry>& transcript, const std::string_view call_id) {
+    for (auto& entry : std::ranges::reverse_view(transcript)) {
         if (entry.kind == EntryKind::Tool && entry.call_id == call_id) {
             return &entry;
         }
     }
     return nullptr;
+}
+
+void finishBufferAssistantEntries(std::deque<UiEntry>& transcript, const std::string_view turn_id) {
+    for (UiEntry& entry : transcript) {
+        if (entry.kind == EntryKind::Assistant && entry.turn_id == turn_id) {
+            entry.finished = true;
+        }
+    }
+}
+
+void addBufferMessageOnce(std::deque<UiEntry>& transcript, std::size_t& transcript_bytes, const EntryKind kind,
+                          const std::string_view text) {
+    if (!transcript.empty() && transcript.back().text == text) return;
+    addBufferEntry(transcript, transcript_bytes,
+                   {
+                       .kind = kind,
+                       .turn_id = {},
+                       .call_id = {},
+                       .title = kind == EntryKind::Error ? "error" : "notice",
+                       .text = std::string(text),
+                       .output = {},
+                       .markdown_cache = {},
+                       .edit = {},
+                   });
+}
+
+void applyEventToBuffer(std::deque<UiEntry>& transcript, std::size_t& transcript_bytes,
+                        const microgravity::GravityEvent& event, const std::string_view assistant_title) {
+    using microgravity::GravityEventType;
+
+    switch (event.type) {
+        case GravityEventType::TurnStarted:
+        case GravityEventType::ThoughtDelta: break;
+
+        case GravityEventType::TextDelta:
+            if (!transcript.empty() && transcript.back().kind == EntryKind::Assistant &&
+                transcript.back().turn_id == event.turn_id && !transcript.back().finished) {
+                appendBufferText(transcript_bytes, transcript.back(), event.text);
+            } else {
+                addBufferEntry(transcript, transcript_bytes,
+                               {
+                                   .kind = EntryKind::Assistant,
+                                   .turn_id = event.turn_id,
+                                   .call_id = {},
+                                   .title = std::string(assistant_title),
+                                   .text = event.text,
+                                   .output = {},
+                                   .markdown_cache = {},
+                                   .finished = false,
+                                   .edit = {},
+                               });
+            }
+            break;
+
+        case GravityEventType::ToolStarted:
+            addBufferEntry(transcript, transcript_bytes,
+                           {
+                               .kind = EntryKind::Tool,
+                               .turn_id = event.turn_id,
+                               .call_id = event.call_id,
+                               .title = event.tool_name,
+                               .text = event.text,
+                               .output = {},
+                               .markdown_cache = {},
+                               .finished = false,
+                               .edit = {},
+                           });
+            break;
+
+        case GravityEventType::ToolFinished: {
+            UiEntry* entry = findBufferToolEntry(transcript, event.call_id);
+            if (entry == nullptr) {
+                entry = &addBufferEntry(transcript, transcript_bytes,
+                                        {
+                                            .kind = EntryKind::Tool,
+                                            .turn_id = event.turn_id,
+                                            .call_id = event.call_id,
+                                            .title = event.tool_name,
+                                            .text = {},
+                                            .output = {},
+                                            .markdown_cache = {},
+                                            .finished = false,
+                                            .edit = {},
+                                        });
+            }
+            replaceBufferOutput(transcript_bytes, *entry, event.text);
+            replaceBufferEdit(transcript_bytes, *entry, event.edit);
+            entry->finished = true;
+            entry->succeeded = event.succeeded;
+            break;
+        }
+
+        case GravityEventType::TurnCompleted: finishBufferAssistantEntries(transcript, event.turn_id); break;
+
+        case GravityEventType::TurnInterrupted:
+            finishBufferAssistantEntries(transcript, event.turn_id);
+            addBufferMessageOnce(transcript, transcript_bytes, EntryKind::Notice, event.text);
+            break;
+
+        case GravityEventType::Error:
+            finishBufferAssistantEntries(transcript, event.turn_id);
+            addBufferMessageOnce(transcript, transcript_bytes, EntryKind::Error, event.text);
+            break;
+    }
+
+    trimBuffer(transcript, transcript_bytes);
+}
+
+UiEntry& addEntry(UiState& state, UiEntry entry) {
+    return addBufferEntry(state.transcript, state.transcript_bytes, std::move(entry));
+}
+
+void replaceEntryOutput(UiState& state, UiEntry& entry, std::string output) {
+    replaceBufferOutput(state.transcript_bytes, entry, std::move(output));
+}
+
+UiEntry* findToolEntry(UiState& state, const std::string_view call_id) {
+    return findBufferToolEntry(state.transcript, call_id);
+}
+
+WorkerPane& findOrCreateWorkerPane(UiState& state, const std::string_view name) {
+    for (WorkerPane& pane : state.worker_panes) {
+        if (pane.name == name) return pane;
+    }
+    state.worker_panes.push_back({.name = std::string(name)});
+    return state.worker_panes.back();
+}
+
+WorkerPane* findWorkerPane(UiState& state, const std::string_view name) {
+    for (WorkerPane& pane : state.worker_panes) {
+        if (pane.name == name) return &pane;
+    }
+    return nullptr;
+}
+
+std::size_t& activeScroll(UiState& state) {
+    if (state.active_view == "board") return state.board_scroll;
+    if (state.active_view != "coordinator") {
+        if (WorkerPane* pane = findWorkerPane(state, state.active_view)) return pane->scroll;
+    }
+    return state.scroll;
+}
+
+std::size_t activeScrollValue(const UiState& state) {
+    if (state.active_view == "board") return state.board_scroll;
+    if (state.active_view != "coordinator") {
+        for (const WorkerPane& pane : state.worker_panes) {
+            if (pane.name == state.active_view) return pane.scroll;
+        }
+    }
+    return state.scroll;
+}
+
+bool anyWorkerWorking(const UiState& state) {
+    if (!state.swarm_snapshot) return false;
+    return std::ranges::any_of(state.swarm_snapshot->workers, [](const microgravity::SwarmWorkerSnapshot& worker) {
+        return worker.state == microgravity::SwarmWorkerState::Working;
+    });
 }
 
 std::expected<void, std::string> addSavedItem(UiState& state, const microgravity::SavedTurn& turn,
@@ -397,14 +637,6 @@ void syncFooterStatus(UiState& state, const microgravity::GravityApi& api) {
     }
 }
 
-void finishAssistantEntries(UiState& state, const std::string_view turn_id) {
-    for (UiEntry& entry : state.transcript) {
-        if (entry.kind == EntryKind::Assistant && entry.turn_id == turn_id) {
-            entry.finished = true;
-        }
-    }
-}
-
 void addMessage(UiState& state, const EntryKind kind, const std::string_view text) {
     addEntry(state, {
                         .kind = kind,
@@ -419,99 +651,27 @@ void addMessage(UiState& state, const EntryKind kind, const std::string_view tex
 }
 
 void addNoticeOnce(UiState& state, const EntryKind kind, const std::string_view text) {
-    if (!state.transcript.empty() && state.transcript.back().text == text) {
-        return;
-    }
-    addMessage(state, kind, text);
+    addBufferMessageOnce(state.transcript, state.transcript_bytes, kind, text);
 }
 
 void applyEvent(UiState& state, const microgravity::GravityEvent& event) {
     using microgravity::GravityEventType;
 
+    applyEventToBuffer(state.transcript, state.transcript_bytes, event, "antigravity");
     switch (event.type) {
         case GravityEventType::TurnStarted:
             state.status = "Thinking...";
             state.turn_started_at = std::chrono::steady_clock::now();
             break;
-
         case GravityEventType::ThoughtDelta: state.status = "Thinking..."; break;
-
-        case GravityEventType::TextDelta:
-            if (!state.transcript.empty() && state.transcript.back().kind == EntryKind::Assistant &&
-                state.transcript.back().turn_id == event.turn_id && !state.transcript.back().finished) {
-                appendEntryText(state, state.transcript.back(), event.text);
-            } else {
-                addEntry(state, {
-                                    .kind = EntryKind::Assistant,
-                                    .turn_id = event.turn_id,
-                                    .call_id = {},
-                                    .title = "antigravity",
-                                    .text = event.text,
-                                    .output = {},
-                                    .markdown_cache = {},
-                                    .finished = false,
-                                    .edit = {},
-                                });
-            }
-            break;
-
-        case GravityEventType::ToolStarted:
-            addEntry(state, {
-                                .kind = EntryKind::Tool,
-                                .turn_id = event.turn_id,
-                                .call_id = event.call_id,
-                                .title = event.tool_name,
-                                .text = event.text,
-                                .output = {},
-                                .markdown_cache = {},
-                                .finished = false,
-                                .edit = {},
-                            });
-            state.status = "Running " + event.tool_name + "...";
-            break;
-
-        case GravityEventType::ToolFinished: {
-            UiEntry* entry = findToolEntry(state, event.call_id);
-            if (entry == nullptr) {
-                entry = &addEntry(state, {
-                                             .kind = EntryKind::Tool,
-                                             .turn_id = event.turn_id,
-                                             .call_id = event.call_id,
-                                             .title = event.tool_name,
-                                             .text = {},
-                                             .output = {},
-                                             .markdown_cache = {},
-                                             .finished = false,
-                                             .edit = {},
-                                         });
-            }
-            replaceEntryOutput(state, *entry, event.text);
-            replaceEntryEdit(state, *entry, event.edit);
-            entry->finished = true;
-            entry->succeeded = event.succeeded;
-            state.status = event.succeeded ? "Tool completed" : "Tool failed";
-            break;
-        }
-
-        case GravityEventType::TurnCompleted:
-            finishAssistantEntries(state, event.turn_id);
-            state.status = "Ready";
-            break;
-
-        case GravityEventType::TurnInterrupted:
-            finishAssistantEntries(state, event.turn_id);
-            addNoticeOnce(state, EntryKind::Notice, event.text);
-            state.status = "Turn interrupted";
-            break;
-
-        case GravityEventType::Error:
-            finishAssistantEntries(state, event.turn_id);
-            addNoticeOnce(state, EntryKind::Error, event.text);
-            state.status = "Turn failed";
-            break;
+        case GravityEventType::ToolStarted: state.status = "Running " + event.tool_name + "..."; break;
+        case GravityEventType::ToolFinished: state.status = event.succeeded ? "Tool completed" : "Tool failed"; break;
+        case GravityEventType::TurnCompleted: state.status = "Ready"; break;
+        case GravityEventType::TurnInterrupted: state.status = "Turn interrupted"; break;
+        case GravityEventType::Error: state.status = "Turn failed"; break;
+        case GravityEventType::TextDelta: break;
     }
 
-    trimTranscript(state);
     state.dirty = true;
 }
 
@@ -523,6 +683,24 @@ void applyPendingEvents(UiState& state, PendingEvents& pending) {
         state.status = "A display update was dropped (out of memory)";
         state.dirty = true;
     }
+}
+
+void applyPendingSwarmUpdates(UiState& state, SwarmUiRuntime& swarm_ui) {
+    if (!swarm_ui.manager) return;
+    bool changed = false;
+    for (const WorkerEventItem& item : swarm_ui.pending_events.take()) {
+        WorkerPane& pane = findOrCreateWorkerPane(state, item.worker);
+        applyEventToBuffer(pane.transcript, pane.transcript_bytes, item.event, item.worker);
+        changed = true;
+    }
+    if (swarm_ui.pending_events.takeStateDirty() || !state.swarm_snapshot) {
+        state.swarm_snapshot = swarm_ui.manager->snapshot();
+        for (const microgravity::SwarmWorkerSnapshot& worker : state.swarm_snapshot->workers) {
+            (void)findOrCreateWorkerPane(state, worker.name);
+        }
+        changed = true;
+    }
+    if (changed) state.dirty = true;
 }
 
 void syncPermissionPrompt(UiState& state, const PendingPermission& pending_permission) {
@@ -1241,10 +1419,11 @@ void appendAssistantLines(std::vector<StyledLine>& lines, UiEntry& entry, const 
     }
 }
 
-std::vector<StyledLine> transcriptLines(UiState& state, const int width) {
+std::vector<StyledLine> renderEntryLines(std::deque<UiEntry>& entries, const bool tool_output_expanded,
+                                         const int width) {
     std::vector<StyledLine> lines;
     const UiEntry* previous_entry = nullptr;
-    for (UiEntry& entry : state.transcript) {
+    for (UiEntry& entry : entries) {
         if (previous_entry != nullptr && previous_entry->kind == EntryKind::Tool && entry.kind == EntryKind::Tool) {
             // Tool output can be visually dense. Codex leaves a little
             // more air between consecutive calls than between other cells.
@@ -1275,7 +1454,7 @@ std::vector<StyledLine> transcriptLines(UiState& state, const int width) {
                 lines.push_back({});
                 break;
             case EntryKind::Tool:
-                appendToolLines(lines, entry, width, state.tool_output_expanded);
+                appendToolLines(lines, entry, width, tool_output_expanded);
                 lines.push_back({});
                 break;
             case EntryKind::Error:
@@ -1299,6 +1478,159 @@ std::vector<StyledLine> transcriptLines(UiState& state, const int width) {
         lines.pop_back();
     }
     return lines;
+}
+
+std::vector<StyledLine> boardLines(const microgravity::SwarmSnapshot& swarm, const int width) {
+    std::vector<StyledLine> lines;
+    StyledLine header;
+    appendSpan(header, "• ", muted_foreground | TB_DIM);
+    appendSpan(header, "Swarm " + swarm.id + " board", TB_DEFAULT | TB_BOLD);
+    appendSpan(header, " (" + std::to_string(swarm.board.size()) + " message(s))", muted_foreground | TB_DIM);
+    lines.push_back(std::move(header));
+    lines.push_back({});
+
+    if (swarm.board.empty()) {
+        StyledLine empty;
+        appendSpan(empty, "  (no board messages yet — type below to broadcast to @all)", muted_foreground | TB_DIM);
+        lines.push_back(std::move(empty));
+        return lines;
+    }
+
+    for (const microgravity::SwarmBoardMessage& msg : swarm.board) {
+        StyledLine meta;
+        appendSpan(meta, "#" + std::to_string(msg.seq) + " ", faint_foreground);
+        appendSpan(meta, msg.from, TB_DEFAULT | TB_BOLD);
+        appendSpan(meta, " → ", faint_foreground);
+        appendSpan(meta, msg.to, success_foreground);
+        if (!msg.timestamp.empty()) {
+            appendSpan(meta, "  " + msg.timestamp, muted_foreground | TB_DIM);
+        }
+        lines.push_back(std::move(meta));
+
+        const StyledLine body_prefix = lineWithPrefix({{.text = "  ", .foreground = TB_DEFAULT}});
+        appendLines(lines, wrapStyledText(msg.text, width, body_prefix, body_prefix));
+        lines.push_back({});
+    }
+    if (!lines.empty() && lines.back().spans.empty() && lines.back().background == TB_DEFAULT) {
+        lines.pop_back();
+    }
+    return lines;
+}
+
+std::vector<StyledLine> workerLines(UiState& state, const std::string_view worker_name, const int width) {
+    std::vector<StyledLine> lines;
+    if (state.swarm_snapshot) {
+        for (const microgravity::SwarmWorkerSnapshot& worker : state.swarm_snapshot->workers) {
+            if (worker.name != worker_name) continue;
+            StyledLine header;
+            appendSpan(header, "• ", muted_foreground | TB_DIM);
+            appendSpan(header, "Worker " + worker.name, TB_DEFAULT | TB_BOLD);
+            uintattr_t state_color = muted_foreground;
+            if (worker.state == microgravity::SwarmWorkerState::Failed) {
+                state_color = error_foreground;
+            } else if (worker.state == microgravity::SwarmWorkerState::Waiting) {
+                state_color = success_foreground;
+            }
+            appendSpan(header, " [" + std::string(microgravity::swarmWorkerStateName(worker.state)) + "]", state_color);
+            std::string meta = " · ws=" + worker.workspace;
+            if (!worker.branch.empty()) meta += " · " + worker.branch;
+            if (worker.merged) meta += " · merged";
+            if (!worker.current_tool.empty()) meta += " · " + worker.current_tool;
+            appendSpan(header, meta, muted_foreground | TB_DIM);
+            lines.push_back(std::move(header));
+            lines.push_back({});
+            break;
+        }
+    }
+
+    WorkerPane* pane = findWorkerPane(state, worker_name);
+    if (pane == nullptr || pane->transcript.empty()) {
+        StyledLine waiting;
+        appendSpan(waiting, "  (waiting for worker output — type below to message @" + std::string(worker_name) + ")",
+                   muted_foreground | TB_DIM);
+        lines.push_back(std::move(waiting));
+        return lines;
+    }
+
+    appendLines(lines, renderEntryLines(pane->transcript, state.tool_output_expanded, width));
+    return lines;
+}
+
+std::vector<StyledLine> transcriptLines(UiState& state, const int width) {
+    if (state.swarm_snapshot) {
+        if (state.active_view == "board") {
+            return boardLines(*state.swarm_snapshot, width);
+        }
+        if (state.active_view != "coordinator") {
+            return workerLines(state, state.active_view, width);
+        }
+    }
+    return renderEntryLines(state.transcript, state.tool_output_expanded, width);
+}
+
+std::string_view swarmSpinnerFrame(const UiState& state) {
+    constexpr std::array<std::string_view, 10> frames{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+    const auto elapsed = std::chrono::steady_clock::now() - state.ui_started_at;
+    const auto ticks =
+        std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() / 90);
+    return frames.at(static_cast<std::size_t>(ticks) % frames.size());
+}
+
+StyledLine swarmBarLine(const UiState& state, const bool turn_active) {
+    StyledLine line{
+        .spans = {},
+        .background = surface_background,
+        .fill_background = true,
+    };
+    const std::string_view spin = swarmSpinnerFrame(state);
+
+    const auto append_tab = [&](const bool active, const std::string_view key, const std::string_view label,
+                                const std::string_view icon, const uintattr_t icon_color) {
+        appendSpan(line, active ? " ▸" : "  ", active ? TB_DEFAULT | TB_BOLD : muted_foreground | TB_DIM);
+        appendSpan(line, "[" + std::string(key) + "] ", active ? TB_DEFAULT | TB_BOLD : faint_foreground);
+        appendSpan(line, label, active ? TB_DEFAULT | TB_BOLD : muted_foreground);
+        if (!icon.empty()) {
+            appendSpan(line, " " + std::string(icon), icon_color);
+        }
+    };
+
+    append_tab(state.active_view == "coordinator", "0", "coord", turn_active ? spin : std::string_view(),
+               TB_DEFAULT | TB_BOLD);
+
+    if (state.swarm_snapshot) {
+        const std::size_t count = std::min<std::size_t>(state.swarm_snapshot->workers.size(), 8);
+        for (std::size_t idx = 0; idx < count; ++idx) {
+            const microgravity::SwarmWorkerSnapshot& worker = state.swarm_snapshot->workers[idx];
+            std::string_view icon;
+            uintattr_t color = muted_foreground;
+            switch (worker.state) {
+                case microgravity::SwarmWorkerState::Working:
+                    icon = spin;
+                    color = TB_DEFAULT | TB_BOLD;
+                    break;
+                case microgravity::SwarmWorkerState::Waiting:
+                    icon = "✓";
+                    color = success_foreground;
+                    break;
+                case microgravity::SwarmWorkerState::Failed:
+                    icon = "✗";
+                    color = error_foreground;
+                    break;
+                case microgravity::SwarmWorkerState::Killed:
+                    icon = "×";
+                    color = faint_foreground;
+                    break;
+            }
+            append_tab(state.active_view == worker.name, std::to_string(idx + 1), worker.name, icon, color);
+        }
+
+        const std::size_t board_count = state.swarm_snapshot->board.size();
+        const std::string board_label = board_count > 0 ? ("board(" + std::to_string(board_count) + ")") : "board";
+        append_tab(state.active_view == "board", "9", board_label, {}, muted_foreground);
+    }
+
+    appendSpan(line, "   Alt+0..9", muted_foreground | TB_DIM);
+    return line;
 }
 
 StyledLine workingLine(const UiState& state) {
@@ -1353,8 +1685,8 @@ StyledLine footerLine(const UiState& state, const bool turn_active, const Overla
         keys = "↑ / ↓ select   enter choose   esc close";
     }
     appendSpan(line, keys, muted_foreground | TB_DIM);
-    if (state.scroll != 0) {
-        appendSpan(line, "   scroll " + std::to_string(state.scroll), muted_foreground | TB_DIM);
+    if (const std::size_t current_scroll = activeScrollValue(state); current_scroll != 0) {
+        appendSpan(line, "   scroll " + std::to_string(current_scroll), muted_foreground | TB_DIM);
     }
     return line;
 }
@@ -1463,20 +1795,26 @@ std::vector<StyledLine> overlayLines(const UiState& state, const microgravity::S
     return lines;
 }
 
-int renderWorkingFrame(const UiState& state) {
-    if (state.working_row < 0 || state.working_row >= tb_height()) {
-        return TB_OK;
+int renderAnimationFrame(const UiState& state, const bool turn_active) {
+    bool drew = false;
+    if (state.swarm_bar_row >= 0 && state.swarm_bar_row < tb_height() && state.swarm_snapshot) {
+        drawLine(state.swarm_bar_row, swarmBarLine(state, turn_active), tb_width());
+        drew = true;
     }
-    StyledLine line = workingLine(state);
-    line.fill_background = true;
-    drawLine(state.working_row, line, tb_width());
-    return tb_present();
+    if (turn_active && state.working_row >= 0 && state.working_row < tb_height()) {
+        StyledLine line = workingLine(state);
+        line.fill_background = true;
+        drawLine(state.working_row, line, tb_width());
+        drew = true;
+    }
+    return drew ? tb_present() : TB_OK;
 }
 
 // Row budget for everything below the transcript. Active turns use:
 // transcript, spacer, Working, spacer, composer. The composer contributes its
 // own shaded top padding.
 struct ComposerLayout {
+    int swarm_bar_rows = 0;
     int working_rows = 0;
     int composer_spacer_rows = 0;
     int footer_rows = 0;
@@ -1492,17 +1830,19 @@ struct ComposerLayout {
 };
 
 ComposerLayout composerLayout(const WrappedText& prompt, const int height, const bool turn_active,
-                              const std::size_t overlay_lines) {
+                              const bool swarm_active, const std::size_t overlay_lines) {
     ComposerLayout layout;
-    layout.working_rows = turn_active && height >= 7 ? 3 : 0;
+    layout.swarm_bar_rows = swarm_active && height >= 6 ? 1 : 0;
+    const int content_height = std::max(1, height - layout.swarm_bar_rows);
+    layout.working_rows = turn_active && content_height >= 7 ? 3 : 0;
     // Without the active-turn area, keep one terminal-background row
     // between the transcript and the composer's shaded surface.
-    layout.composer_spacer_rows = layout.working_rows == 0 && height >= 5 ? 1 : 0;
-    layout.footer_rows = height >= 2 ? 1 : 0;
-    layout.composer_padding = height >= 4 ? 2 : 0;
-    const int available_prompt_rows = std::max(
-        1, height - layout.working_rows - layout.composer_spacer_rows - layout.footer_rows - layout.composer_padding);
-    const int prompt_limit = std::min({maximum_prompt_rows, std::max(1, height / 3), available_prompt_rows});
+    layout.composer_spacer_rows = layout.working_rows == 0 && content_height >= 5 ? 1 : 0;
+    layout.footer_rows = content_height >= 2 ? 1 : 0;
+    layout.composer_padding = content_height >= 4 ? 2 : 0;
+    const int available_prompt_rows = std::max(1, content_height - layout.working_rows - layout.composer_spacer_rows -
+                                                      layout.footer_rows - layout.composer_padding);
+    const int prompt_limit = std::min({maximum_prompt_rows, std::max(1, content_height / 3), available_prompt_rows});
     layout.prompt_rows = std::min(prompt_limit, static_cast<int>(prompt.lines.size()));
 
     const auto prompt_rows = static_cast<std::size_t>(layout.prompt_rows);
@@ -1514,24 +1854,26 @@ ComposerLayout composerLayout(const WrappedText& prompt, const int height, const
         }
     }
     // The overlay takes what is left, keeping one transcript row.
-    const int free_rows = std::max(0, height - layout.lowerRows() - 1);
+    const int free_rows = std::max(0, content_height - layout.lowerRows() - 1);
     layout.overlay_rows = static_cast<int>(std::min(overlay_lines, static_cast<std::size_t>(free_rows)));
     return layout;
 }
 
 // Draws the bottom of the transcript into the body rows, honoring and
 // clamping the scroll offset.
-void drawTranscript(const int body_rows, UiState& state, const int width) {
+void drawTranscript(const int top_row, const int body_rows, UiState& state, const int width) {
+    if (body_rows <= 0) return;
     const std::vector<StyledLine> transcript = transcriptLines(state, width);
     const auto visible_rows = static_cast<std::size_t>(body_rows);
     const std::size_t maximum_scroll = transcript.size() > visible_rows ? transcript.size() - visible_rows : 0;
-    state.scroll = std::min(state.scroll, maximum_scroll);
+    std::size_t& scroll = activeScroll(state);
+    scroll = std::min(scroll, maximum_scroll);
 
-    const std::size_t transcript_end = transcript.size() - state.scroll;
+    const std::size_t transcript_end = transcript.size() - scroll;
     const std::size_t transcript_start = transcript_end > visible_rows ? transcript_end - visible_rows : 0;
-    int row = body_rows - static_cast<int>(transcript_end - transcript_start);
+    int row = top_row + body_rows - static_cast<int>(transcript_end - transcript_start);
     for (std::size_t index = transcript_start; index < transcript_end; ++index, ++row) {
-        if (row >= 0) {
+        if (row >= top_row) {
             drawLine(row, transcript[index], width);
         }
     }
@@ -1553,7 +1895,17 @@ void drawPrompt(const UiState& state, const WrappedText& prompt, const ComposerL
             appendSpan(line, prompt.lines[index]);
         }
         if (state.input.empty() && index == 0) {
-            appendSpan(line, "Ask MicroGravity to do anything", muted_foreground | TB_DIM);
+            std::string placeholder = "Ask MicroGravity to do anything";
+            if (state.swarm_snapshot) {
+                if (state.active_view == "board") {
+                    placeholder = "Broadcast to @all on swarm board...";
+                } else if (state.active_view != "coordinator") {
+                    placeholder = "Message @" + state.active_view + "...";
+                } else {
+                    placeholder = "Ask coordinator (swarm active)...";
+                }
+            }
+            appendSpan(line, placeholder, muted_foreground | TB_DIM);
         }
         drawLine(prompt_top + prompt_row, line, width);
     }
@@ -1573,18 +1925,27 @@ int render(UiState& state, const microgravity::SlashCommandRegistry& commands, c
 
     const WrappedText prompt = wrapText(state.input, width, "› ", "  ", state.input_cursor);
     const std::vector<StyledLine> overlay = overlayLines(state, commands);
-    const ComposerLayout layout = composerLayout(prompt, height, turn_active, overlay.size());
-    const int body_rows = std::max(0, height - layout.lowerRows());
-    drawTranscript(body_rows, state, width);
+    const bool swarm_active = state.swarm_snapshot.has_value();
+    const ComposerLayout layout = composerLayout(prompt, height, turn_active, swarm_active, overlay.size());
+
+    if (layout.swarm_bar_rows != 0) {
+        state.swarm_bar_row = 0;
+        drawLine(0, swarmBarLine(state, turn_active), width);
+    } else {
+        state.swarm_bar_row = -1;
+    }
+
+    const int body_rows = std::max(0, height - layout.swarm_bar_rows - layout.lowerRows());
+    drawTranscript(layout.swarm_bar_rows, body_rows, state, width);
 
     if (layout.working_rows != 0) {
-        state.working_row = body_rows + 1;
+        state.working_row = layout.swarm_bar_rows + body_rows + 1;
         drawLine(state.working_row, workingLine(state), width);
     } else {
         state.working_row = -1;
     }
 
-    const int composer_top = body_rows + layout.working_rows + layout.composer_spacer_rows;
+    const int composer_top = layout.swarm_bar_rows + body_rows + layout.working_rows + layout.composer_spacer_rows;
     for (int composer_row = 0; composer_row < layout.composer_padding + layout.prompt_rows; ++composer_row) {
         drawLine(composer_top + composer_row, {.spans = {}, .background = surface_background, .fill_background = true},
                  width);
@@ -1638,20 +1999,18 @@ void clearComposer(UiState& state) {
     state.input_cursor = 0;
 }
 
-void startTurn(UiState& state, microgravity::GravityApi& api, TurnFuture& turn) {
+void startTurnWithMessage(UiState& state, microgravity::GravityApi& api, TurnFuture& turn, std::string message) {
     if (turn.valid()) {
         state.status = "A turn is already running";
         state.dirty = true;
         return;
     }
-    if (state.input.empty()) {
+    if (message.empty()) {
         state.status = "Enter a message first";
         state.dirty = true;
         return;
     }
 
-    std::string message = composerMessage(state);
-    clearComposer(state);
     state.scroll = 0;
     addEntry(state, {
                         .kind = EntryKind::User,
@@ -1677,6 +2036,57 @@ void startTurn(UiState& state, microgravity::GravityApi& api, TurnFuture& turn) 
         state.status = "Could not start turn";
     }
     state.dirty = true;
+}
+
+void startTurn(UiState& state, microgravity::GravityApi& api, TurnFuture& turn) {
+    if (turn.valid()) {
+        state.status = "A turn is already running";
+        state.dirty = true;
+        return;
+    }
+    if (state.input.empty()) {
+        state.status = "Enter a message first";
+        state.dirty = true;
+        return;
+    }
+
+    std::string message = composerMessage(state);
+    clearComposer(state);
+    startTurnWithMessage(state, api, turn, std::move(message));
+}
+
+std::expected<std::string, std::string> activateSwarm(UiState& state, microgravity::GravityApi& api,
+                                                      SwarmUiRuntime& swarm_ui, const TurnFuture& turn) {
+    if (swarm_ui.manager) {
+        return "Swarm " + swarm_ui.manager->id() + " is already active";
+    }
+    if (turn.valid()) {
+        return std::unexpected("Wait for the active turn to finish before starting a swarm");
+    }
+
+    auto started = microgravity::SwarmManager::start({
+        .base_config = api.config(),
+        .max_workers = swarm_ui.max_workers,
+        .on_worker_event =
+            [&swarm_ui](const std::string_view worker, const microgravity::GravityEvent& event) {
+                swarm_ui.pending_events.push(worker, event);
+            },
+        .on_state_change = [&swarm_ui] { swarm_ui.pending_events.markStateDirty(); },
+    });
+    if (!started) return std::unexpected("Could not start Swarm: " + started.error());
+
+    auto attached =
+        api.setExtraMcpServers({(*started)->mcpServerConfigFor("coordinator")}, (*started)->coordinatorInstructions());
+    if (!attached) {
+        (*started)->shutdown();
+        return std::unexpected("Could not attach Swarm MCP server: " + attached.error());
+    }
+
+    swarm_ui.manager = std::move(*started);
+    state.swarm_snapshot = swarm_ui.manager->snapshot();
+    state.active_view = "coordinator";
+    return "Swarm " + swarm_ui.manager->id() + " active (max " + std::to_string(swarm_ui.max_workers) +
+           " workers). Use Alt+0..9, /board, or /swarm to switch views.";
 }
 
 void collectFinishedTurn(UiState& state, PendingEvents& pending, const microgravity::GravityApi& api,
@@ -1732,48 +2142,86 @@ struct Overloaded : Handlers... {
 };
 
 // The only place slash-command effects are carried out.
-void applyCommandEffect(UiState& state, microgravity::GravityApi& api, const TurnFuture& turn,
+void applyCommandEffect(UiState& state, microgravity::GravityApi& api, SwarmUiRuntime& swarm_ui, TurnFuture& turn,
                         microgravity::CommandEffect effect) {
-    std::visit(Overloaded{
-                   [&state](microgravity::ShowNotice& notice) { addMessage(state, EntryKind::Notice, notice.text); },
-                   [&state](microgravity::ShowError& error) { addMessage(state, EntryKind::Error, error.text); },
-                   [&](microgravity::ResetConversation& /*reset*/) { resetConversation(state, api, turn); },
-                   [&state](microgravity::Quit& /*quit*/) { state.quitting = true; },
-                   [&state](microgravity::OpenPicker& picker) {
-                       if (picker.options.empty()) return;
-                       picker.selected = std::min(picker.selected, picker.options.size() - 1);
-                       state.picker = std::move(picker);
-                   },
-                   [&](microgravity::UpdateApi& update) {
-                       if (turn.valid()) {
-                           addMessage(state, EntryKind::Error, "The agent cannot change while a turn is running");
-                           return;
-                       }
-                       auto result = update.apply(api);
-                       addMessage(state, result ? EntryKind::Notice : EntryKind::Error,
-                                  result ? *result : result.error());
-                   },
-               },
-               effect);
+    std::visit(
+        Overloaded{
+            [&state](microgravity::ShowNotice& notice) { addMessage(state, EntryKind::Notice, notice.text); },
+            [&state](microgravity::ShowError& error) { addMessage(state, EntryKind::Error, error.text); },
+            [&](microgravity::ResetConversation& /*reset*/) { resetConversation(state, api, turn); },
+            [&state](microgravity::Quit& /*quit*/) { state.quitting = true; },
+            [&state](microgravity::OpenPicker& picker) {
+                if (picker.options.empty()) return;
+                picker.selected = std::min(picker.selected, picker.options.size() - 1);
+                state.picker = std::move(picker);
+            },
+            [&](microgravity::UpdateApi& update) {
+                if (turn.valid()) {
+                    addMessage(state, EntryKind::Error, "The agent cannot change while a turn is running");
+                    return;
+                }
+                auto result = update.apply(api);
+                addMessage(state, result ? EntryKind::Notice : EntryKind::Error, result ? *result : result.error());
+            },
+            [&](microgravity::StartSwarm& start) {
+                const bool was_active = swarm_ui.manager != nullptr;
+                if (!was_active) {
+                    auto activated = activateSwarm(state, api, swarm_ui, turn);
+                    if (!activated) {
+                        addMessage(state, EntryKind::Error, activated.error());
+                        return;
+                    }
+                    addMessage(state, EntryKind::Notice, *activated);
+                }
+                state.active_view = "coordinator";
+                if (!start.goal.empty()) {
+                    startTurnWithMessage(state, api, turn, std::move(start.goal));
+                }
+            },
+            [&state](microgravity::SelectSwarmView& select) {
+                state.active_view = std::move(select.target);
+                state.status = "Viewing " + state.active_view;
+            },
+            [&](microgravity::KillSwarmWorker& kill) {
+                if (!swarm_ui.manager) {
+                    addMessage(state, EntryKind::Error, "Swarm is not active");
+                    return;
+                }
+                auto killed = swarm_ui.manager->killWorker(kill.target, false);
+                state.swarm_snapshot = swarm_ui.manager->snapshot();
+                addMessage(state, killed ? EntryKind::Notice : EntryKind::Error, killed ? *killed : killed.error());
+                state.status = killed ? *killed : killed.error();
+            },
+        },
+        effect);
 }
 
-microgravity::CommandSnapshot commandSnapshot(const microgravity::GravityApi& api, const TurnFuture& turn) {
-    microgravity::CommandSnapshot snapshot{.turn_running = turn.valid(), .agent = std::nullopt};
+microgravity::CommandSnapshot commandSnapshot(const UiState& state, const microgravity::GravityApi& api,
+                                              const SwarmUiRuntime& swarm_ui, const TurnFuture& turn) {
+    microgravity::CommandSnapshot snapshot{
+        .turn_running = turn.valid(),
+        .agent = std::nullopt,
+        .swarm = std::nullopt,
+        .active_view = state.active_view,
+    };
     if (!snapshot.turn_running) {
         if (auto status = api.status()) snapshot.agent = std::move(*status);
+    }
+    if (swarm_ui.manager) {
+        snapshot.swarm = swarm_ui.manager->snapshot();
     }
     return snapshot;
 }
 
-bool runCommand(UiState& state, microgravity::GravityApi& api, const TurnFuture& turn,
+bool runCommand(UiState& state, microgravity::GravityApi& api, SwarmUiRuntime& swarm_ui, TurnFuture& turn,
                 const microgravity::SlashCommandRegistry& commands, const std::string& line) {
     std::optional<std::vector<microgravity::CommandEffect>> effects =
-        commands.dispatch(line, commandSnapshot(api, turn));
+        commands.dispatch(line, commandSnapshot(state, api, swarm_ui, turn));
     if (!effects) return false;
     clearComposer(state);
-    state.scroll = 0;
+    activeScroll(state) = 0;
     for (microgravity::CommandEffect& effect : *effects) {
-        applyCommandEffect(state, api, turn, std::move(effect));
+        applyCommandEffect(state, api, swarm_ui, turn, std::move(effect));
     }
     if (!turn.valid()) {
         syncFooterStatus(state, api);
@@ -1782,9 +2230,46 @@ bool runCommand(UiState& state, microgravity::GravityApi& api, const TurnFuture&
     return true;
 }
 
-void submitInput(UiState& state, microgravity::GravityApi& api, TurnFuture& turn,
+void submitInput(UiState& state, microgravity::GravityApi& api, SwarmUiRuntime& swarm_ui, TurnFuture& turn,
                  const microgravity::SlashCommandRegistry& commands) {
-    if (state.input.starts_with('/') && runCommand(state, api, turn, commands, composerMessage(state))) {
+    if (state.input.starts_with('/') && runCommand(state, api, swarm_ui, turn, commands, composerMessage(state))) {
+        return;
+    }
+    if (swarm_ui.manager && state.active_view != "coordinator") {
+        if (state.input.empty()) {
+            state.status = "Enter a message first";
+            state.dirty = true;
+            return;
+        }
+        std::string message = composerMessage(state);
+        clearComposer(state);
+        const std::string recipient = state.active_view == "board" ? std::string("@all") : ("@" + state.active_view);
+        auto posted = swarm_ui.manager->postMessage("user", recipient, message);
+        state.swarm_snapshot = swarm_ui.manager->snapshot();
+        if (!posted) {
+            addMessage(state, EntryKind::Error, posted.error());
+            state.status = posted.error();
+        } else {
+            if (state.active_view != "board") {
+                WorkerPane& pane = findOrCreateWorkerPane(state, state.active_view);
+                pane.scroll = 0;
+                addBufferEntry(pane.transcript, pane.transcript_bytes,
+                               {
+                                   .kind = EntryKind::User,
+                                   .turn_id = {},
+                                   .call_id = {},
+                                   .title = "you",
+                                   .text = std::move(message),
+                                   .output = {},
+                                   .markdown_cache = {},
+                                   .edit = {},
+                               });
+            } else {
+                state.board_scroll = 0;
+            }
+            state.status = *posted;
+        }
+        state.dirty = true;
         return;
     }
     startTurn(state, api, turn);
@@ -1831,7 +2316,7 @@ bool handlePermissionKey(UiState& state, PendingPermission& pending_permission, 
 
 // An open picker is modal: it takes every key except quitting, redrawing
 // and scrolling.
-bool handlePickerKey(UiState& state, microgravity::GravityApi& api, const TurnFuture& turn,
+bool handlePickerKey(UiState& state, microgravity::GravityApi& api, SwarmUiRuntime& swarm_ui, TurnFuture& turn,
                      const microgravity::SlashCommandRegistry& commands, const tb_event& event) {
     if (!state.picker || event.key == TB_KEY_CTRL_Q || event.key == TB_KEY_CTRL_L || isScrollKey(event)) {
         return false;
@@ -1846,7 +2331,7 @@ bool handlePickerKey(UiState& state, microgravity::GravityApi& api, const TurnFu
     } else if (event.key == TB_KEY_ENTER) {
         const std::string line = std::move(picker.options[picker.selected].command);
         state.picker.reset();
-        if (!runCommand(state, api, turn, commands, line)) {
+        if (!runCommand(state, api, swarm_ui, turn, commands, line)) {
             addMessage(state, EntryKind::Error, "Unknown command '" + line + "'");
         }
     }
@@ -1855,7 +2340,7 @@ bool handlePickerKey(UiState& state, microgravity::GravityApi& api, const TurnFu
 }
 
 // Up and Down select a command, Tab completes its name, and Enter runs it.
-bool handleCommandMenuKey(UiState& state, microgravity::GravityApi& api, TurnFuture& turn,
+bool handleCommandMenuKey(UiState& state, microgravity::GravityApi& api, SwarmUiRuntime& swarm_ui, TurnFuture& turn,
                           const microgravity::SlashCommandRegistry& commands, const tb_event& event) {
     const std::vector<const microgravity::SlashCommand*> matches = commands.completions(state.input);
     if (matches.empty()) return false;
@@ -1870,7 +2355,7 @@ bool handleCommandMenuKey(UiState& state, microgravity::GravityApi& api, TurnFut
         setComposerText(state, "/" + std::string(command.name()) + (takes_arguments ? " " : ""));
     } else if (event.key == TB_KEY_ENTER) {
         setComposerText(state, "/" + std::string(command.name()));
-        submitInput(state, api, turn, commands);
+        submitInput(state, api, swarm_ui, turn, commands);
     } else {
         return false;
     }
@@ -1924,6 +2409,29 @@ void moveInputCursor(UiState& state, const std::size_t cursor) {
 }
 
 bool hasAlt(const tb_event& event) { return (event.mod & TB_MOD_ALT) != 0; }
+
+bool handleSwarmKey(UiState& state, const SwarmUiRuntime& swarm_ui, const tb_event& event) {
+    if (!swarm_ui.manager || !hasAlt(event) || event.ch < '0' || event.ch > '9') return false;
+    if (event.ch == '0') {
+        state.active_view = "coordinator";
+        state.status = "Viewing coordinator";
+        state.dirty = true;
+        return true;
+    }
+    if (event.ch == '9') {
+        state.active_view = "board";
+        state.status = "Viewing board";
+        state.dirty = true;
+        return true;
+    }
+    const auto worker_idx = static_cast<std::size_t>(event.ch - '1');
+    if (state.swarm_snapshot && worker_idx < state.swarm_snapshot->workers.size()) {
+        state.active_view = state.swarm_snapshot->workers[worker_idx].name;
+        state.status = "Viewing " + state.active_view;
+        state.dirty = true;
+    }
+    return true;
+}
 
 // Quit, line jumps, and the Escape-prefixed word jumps many terminals send for
 // option-left and option-right.
@@ -1997,7 +2505,7 @@ bool handleControlKey(UiState& state, microgravity::GravityApi& api, const TurnF
 }
 
 // Redraw, tool output expansion, newlines, sending, and character erases.
-bool handleEditKey(UiState& state, microgravity::GravityApi& api, TurnFuture& turn,
+bool handleEditKey(UiState& state, microgravity::GravityApi& api, SwarmUiRuntime& swarm_ui, TurnFuture& turn,
                    const microgravity::SlashCommandRegistry& commands, const tb_event& event) {
     if (event.key == TB_KEY_CTRL_L) {
         tb_invalidate();
@@ -2006,7 +2514,7 @@ bool handleEditKey(UiState& state, microgravity::GravityApi& api, TurnFuture& tu
     }
     if (event.key == TB_KEY_CTRL_T) {
         state.tool_output_expanded = !state.tool_output_expanded;
-        state.scroll = 0;
+        activeScroll(state) = 0;
         state.dirty = true;
         return true;
     }
@@ -2015,7 +2523,7 @@ bool handleEditKey(UiState& state, microgravity::GravityApi& api, TurnFuture& tu
         return true;
     }
     if (event.key == TB_KEY_ENTER) {
-        submitInput(state, api, turn, commands);
+        submitInput(state, api, swarm_ui, turn, commands);
         return true;
     }
     if (event.key == TB_KEY_BACKSPACE || event.key == TB_KEY_BACKSPACE2) {
@@ -2077,27 +2585,31 @@ bool handleScrollKey(UiState& state, const tb_event& event) {
     const auto page = static_cast<std::size_t>(std::max(1, tb_height() - 3));
     if (event.key == TB_KEY_PGUP || event.key == TB_KEY_MOUSE_WHEEL_UP) {
         const std::size_t amount = event.key == TB_KEY_MOUSE_WHEEL_UP ? 3 : page;
-        state.scroll += amount;
+        activeScroll(state) += amount;
         state.dirty = true;
         return true;
     }
     if (event.key == TB_KEY_PGDN || event.key == TB_KEY_MOUSE_WHEEL_DOWN) {
         const std::size_t amount = event.key == TB_KEY_MOUSE_WHEEL_DOWN ? 3 : page;
-        state.scroll = state.scroll > amount ? state.scroll - amount : 0;
+        std::size_t& scroll = activeScroll(state);
+        scroll = scroll > amount ? scroll - amount : 0;
         state.dirty = true;
         return true;
     }
     return false;
 }
 
-void handleKey(UiState& state, PendingPermission& pending_permission, microgravity::GravityApi& api, TurnFuture& turn,
-               const microgravity::SlashCommandRegistry& commands, const tb_event& event) {
+void handleKey(UiState& state, PendingPermission& pending_permission, microgravity::GravityApi& api,
+               SwarmUiRuntime& swarm_ui, TurnFuture& turn, const microgravity::SlashCommandRegistry& commands,
+               const tb_event& event) {
     const std::size_t input_size = state.input.size();
-    const bool handled =
-        handlePermissionKey(state, pending_permission, event) || handlePickerKey(state, api, turn, commands, event) ||
-        handleCommandMenuKey(state, api, turn, commands, event) || handleQuitOrJumpKey(state, event) ||
-        handleControlKey(state, api, turn, event) || handleEditKey(state, api, turn, commands, event) ||
-        handleCursorKey(state, event) || handleScrollKey(state, event);
+    const bool handled = handlePermissionKey(state, pending_permission, event) ||
+                         handlePickerKey(state, api, swarm_ui, turn, commands, event) ||
+                         handleCommandMenuKey(state, api, swarm_ui, turn, commands, event) ||
+                         handleSwarmKey(state, swarm_ui, event) || handleQuitOrJumpKey(state, event) ||
+                         handleControlKey(state, api, turn, event) ||
+                         handleEditKey(state, api, swarm_ui, turn, commands, event) || handleCursorKey(state, event) ||
+                         handleScrollKey(state, event);
     if (!handled && event.ch != 0 && (tb_iswprint(event.ch) != 0)) {
         insertCodepoint(state, event.ch);
     }
@@ -2118,8 +2630,9 @@ void stopActiveTurn(UiState& state, PendingEvents& pending, PendingPermission& p
 
 // Applies one terminal event. Keys between the bracketed-paste markers are
 // collected into the pending paste instead of being handled as keys.
-void handleEvent(UiState& state, PendingPermission& pending_permission, microgravity::GravityApi& api, TurnFuture& turn,
-                 const microgravity::SlashCommandRegistry& commands, const tb_event& event) {
+void handleEvent(UiState& state, PendingPermission& pending_permission, microgravity::GravityApi& api,
+                 SwarmUiRuntime& swarm_ui, TurnFuture& turn, const microgravity::SlashCommandRegistry& commands,
+                 const tb_event& event) {
     if (event.type == microgravity::terminal::paste_start_event) {
         state.paste.clear();
         state.pasting = true;
@@ -2131,7 +2644,7 @@ void handleEvent(UiState& state, PendingPermission& pending_permission, microgra
     } else if (state.pasting && event.type == TB_EVENT_KEY) {
         appendPastedKey(state, event);
     } else if (event.type == TB_EVENT_KEY || event.type == TB_EVENT_MOUSE) {
-        handleKey(state, pending_permission, api, turn, commands, event);
+        handleKey(state, pending_permission, api, swarm_ui, turn, commands, event);
     } else if (event.type == TB_EVENT_RESIZE) {
         state.dirty = true;
     }
@@ -2155,15 +2668,34 @@ std::expected<void, std::string> configureTerminal() {
 
 namespace microgravity {
 
-std::expected<void, std::string> runInteractive(GravityApiConfig config, const SlashCommandRegistry& commands) {
+std::expected<void, std::string> runInteractive(GravityApiConfig config, const SlashCommandRegistry& commands,
+                                                const UiOptions options) {
     PendingEvents pending;
     PendingPermission pending_permission;
+    SwarmUiRuntime swarm_ui;
+    swarm_ui.max_workers = options.max_workers;
+
+    UiState state;
+    if (options.start_swarm) {
+        auto started = SwarmManager::start({
+            .base_config = config,
+            .max_workers = swarm_ui.max_workers,
+            .on_worker_event = [&swarm_ui](const std::string_view worker,
+                                           const GravityEvent& event) { swarm_ui.pending_events.push(worker, event); },
+            .on_state_change = [&swarm_ui] { swarm_ui.pending_events.markStateDirty(); },
+        });
+        if (!started) return std::unexpected("Could not start Swarm: " + started.error());
+        swarm_ui.manager = std::move(*started);
+        config.extra_mcp_servers.push_back(swarm_ui.manager->mcpServerConfigFor("coordinator"));
+        config.extra_system_prompt = swarm_ui.manager->coordinatorInstructions();
+        state.swarm_snapshot = swarm_ui.manager->snapshot();
+    }
+
     config.permission_handler = [&pending_permission](const PermissionRequest& request, std::stop_token stop_token) {
         return pending_permission.ask(request, std::move(stop_token));
     };
 
     GravityEventEmitter emitter([&pending](const GravityEvent& event) { pending.push(event); });
-    UiState state;
     state.active_model = config.model;
     state.active_effort = config.reasoning_effort;
     state.active_mode = config.mode;
@@ -2185,6 +2717,7 @@ std::expected<void, std::string> runInteractive(GravityApiConfig config, const S
     std::string terminal_error;
     while (!state.quitting) {
         applyPendingEvents(state, pending);
+        applyPendingSwarmUpdates(state, swarm_ui);
         syncPermissionPrompt(state, pending_permission);
         collectFinishedTurn(state, pending, api, turn);
 
@@ -2196,12 +2729,13 @@ std::expected<void, std::string> runInteractive(GravityApiConfig config, const S
             }
         }
 
+        const bool animating = turn.valid() || anyWorkerWorking(state);
         tb_event event{};
-        const int polled = tb_peek_event(&event, turn.valid() ? animation_frame_milliseconds : idle_poll_milliseconds);
+        const int polled = tb_peek_event(&event, animating ? animation_frame_milliseconds : idle_poll_milliseconds);
         if (polled == TB_OK) {
-            handleEvent(state, pending_permission, api, turn, commands, event);
-        } else if (polled == TB_ERR_NO_EVENT && turn.valid()) {
-            const int animated = renderWorkingFrame(state);
+            handleEvent(state, pending_permission, api, swarm_ui, turn, commands, event);
+        } else if (polled == TB_ERR_NO_EVENT && animating) {
+            const int animated = renderAnimationFrame(state, turn.valid());
             if (animated != TB_OK) {
                 terminal_error = "Could not render terminal animation: " + std::string(tb_strerror(animated));
                 break;
@@ -2214,6 +2748,7 @@ std::expected<void, std::string> runInteractive(GravityApiConfig config, const S
 
     stopActiveTurn(state, pending, pending_permission, api, turn);
     api.shutdown();
+    if (swarm_ui.manager) swarm_ui.manager->shutdown();
     if (!terminal_error.empty()) {
         return std::unexpected(std::move(terminal_error));
     }

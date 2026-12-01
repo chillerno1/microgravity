@@ -75,6 +75,12 @@ struct RemoteSessionSummary {
     std::string updated_at;
 };
 
+struct McpStdioServerConfig {
+    std::string name;
+    std::string command;
+    std::vector<std::string> args;
+};
+
 struct GravityApiConfig {
     std::string acp_command = "agy";
     std::vector<std::string> acp_args = {"acp"};
@@ -87,11 +93,15 @@ struct GravityApiConfig {
     std::string auth_method;
     // Optional AGENTS.md text sent via _meta.antigravity.systemPrompt.append.
     std::string system_prompt_append;
+    // Extra harness-supplied instructions (e.g. swarm coordinator guidance).
+    std::string extra_system_prompt;
     // Built-in Code Mode MCP batch executor policy (soft, strict, or off).
     CodeMode code_mode = CodeMode::Soft;
     // Absolute path to the microgravity binary used to launch `mcp-codemode`.
     // Empty resolves the running executable automatically.
     std::string code_mode_command;
+    // Additional stdio MCP servers attached to ACP session setup (e.g. swarm).
+    std::vector<McpStdioServerConfig> extra_mcp_servers;
     std::optional<std::string> resume_session_id;
     std::optional<std::filesystem::path> resume_conversation;
     bool auto_approve_permissions = false;
@@ -161,6 +171,13 @@ public:
 
     // Rejected while a turn is active so session state has a single owner.
     std::expected<void, std::string> resetConversation();
+
+    // Attaches or clears extra stdio MCP servers (such as swarm) and extra
+    // prompt guidance, restarting the ACP session so the agent loads them.
+    std::expected<void, std::string> setExtraMcpServers(std::vector<McpStdioServerConfig> servers,
+                                                        std::string extra_system_prompt);
+
+    [[nodiscard]] const GravityApiConfig& config() const noexcept { return config_; }
 
     std::expected<GravityApiStatus, std::string> status() const;
     std::expected<void, std::string> setModel(std::string_view model);

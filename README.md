@@ -25,7 +25,7 @@ cd microgravity
 make && make install
 ```
 
-The stripped binary is written to `build/microgravity` (~535 KiB). Run the test suite with `make test` and footprint checks with `make footprint`.
+The stripped binary is written to `build/microgravity` (~650 KiB). Run the test suite with `make test` and footprint checks with `make footprint`.
 
 ## Quickstart
 
@@ -66,7 +66,11 @@ Inside the interactive TUI, slash commands let you switch live:
 - `/effort [level]` — switch thinking level for the current model
 - `/mode [name]` — switch execution mode (`default`, `auto_edit`, `plan`, `yolo`)
 - `/new` — start a new Antigravity session
-- `/status` — display backend version, session ID, model, effort, mode, and token usage
+- `/swarm [goal]` — start Swarm mode (with an optional goal) or open the live coordinator/worker/board picker
+- `/board` — switch to the shared swarm message board
+- `/view [name]` — switch between `coordinator`, `board`, or a named worker transcript
+- `/kill [name|all]` — stop a swarm worker (or all active workers)
+- `/status` — display backend version, session ID, model, effort, mode, Code Mode, Swarm status, and token usage
 - `/quit` — exit MicroGravity
 
 ### Permissions and questions
@@ -102,6 +106,20 @@ microgravity                          # soft mode (default): eager execute MCP +
 microgravity --codemode=strict        # strict mode: also disables built-in edit_file/write_file/run_command
 microgravity --no-codemode            # off: plain ACP session with no Code Mode MCP
 microgravity mcp-codemode --cwd .     # standalone stdio MCP server usable from any MCP client
+```
+
+### Built-in Swarm (lightweight multi-agent orchestration)
+
+MicroGravity also includes a minimal native Swarm engine (`swarm.cpp`, `microgravity mcp-swarm`) inside the same binary. Enable it with `--swarm`, `microgravity swarm [PROMPT]`, or `/swarm [goal]` inside the TUI:
+
+- **Coordinator + async workers**: the coordinator gets six MCP tools (`swarm_spawn`, `swarm_post`, `swarm_read`, `swarm_wait`, `swarm_merge`, `swarm_kill`) over a private `AF_UNIX` socket; each worker runs its own `agy acp` session with Code Mode enabled and auto-approved permissions, plus `swarm_post` and `swarm_read`.
+- **Isolated git worktrees + clean merging**: spawn read-only researchers with `workspace: "inherit"` or parallel editors with `workspace: "worktree"` (each gets its own `swarm/<id>/<name>` branch). Land finished branches back into main with `swarm_merge` (`merge`, `ff`, or `squash`, auto-committing clean worker edits and auto-aborting on conflicts so main stays clean).
+- **Live TUI strip & panes**: when Swarm is active, a compact 1-row top strip shows `[0] coord`, `[1..8] <worker>` with live spinners/status icons, and `[9] board`. Switch panes with `Alt+0..9` or `/view` / `/board`, and type directly in a worker pane to wake `@<worker>` or in the board pane to broadcast to `@all`.
+- **Persistent board log**: every board message is appended to `$MICROGRAVITY_HOME/swarms/<id>/board.jsonl`.
+
+```shell
+microgravity swarm "Split into 2 worktree workers to refactor parser and tests"
+microgravity --swarm --max-workers 3
 ```
 
 ### Global instructions

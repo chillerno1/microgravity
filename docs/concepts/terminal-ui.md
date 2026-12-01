@@ -18,9 +18,12 @@ streaming Markdown rendering.
 | `Alt+Left` / `Alt+Right` (or `Alt+B` / `Alt+F`) | Jump by word |
 | `Alt+Backspace` | Delete previous word |
 | `Ctrl+U` / `Ctrl+K` | Delete to start / end of composer |
-| `PgUp` / `PgDn` / Mouse wheel | Scroll transcript |
+| `Alt+0` | Switch to coordinator pane (when Swarm is active) |
+| `Alt+1` .. `Alt+8` | Switch to worker 1..8 live transcript pane (when Swarm is active) |
+| `Alt+9` | Switch to shared Swarm board view (when Swarm is active) |
+| `PgUp` / `PgDn` / Mouse wheel | Scroll active pane transcript |
 | `Ctrl+D` | Quit when composer is empty and idle (otherwise forward-delete) |
-| `Ctrl+Q` | Quit immediately (cancelling any active turn cleanly) |
+| `Ctrl+Q` | Quit immediately (cancelling any active turn and shutting down Swarm workers cleanly) |
 
 ## Slash Commands
 
@@ -30,7 +33,11 @@ streaming Markdown rendering.
 | `/effort [level]` | Switch thinking effort for the current model |
 | `/mode [name]` | Switch execution mode (`default`, `auto_edit`, `plan`, `yolo`) |
 | `/new` | Close the current ACP session and start a fresh one |
-| `/status` | Show backend info, session ID, model, effort, mode, saved turns, and context tokens |
+| `/swarm [goal]` | Start Swarm mode (with optional goal) or open the coordinator/worker/board picker |
+| `/board` | Switch to the shared Swarm message board |
+| `/view [name]` | Switch pane between `coordinator`, `board`, or a named worker |
+| `/kill [name\|all]` | Stop a Swarm worker or all active workers |
+| `/status` | Show backend info, session ID, model, effort, mode, Code Mode, Swarm status, saved turns, and context tokens |
 | `/quit` | Exit MicroGravity |
 
 ## Interactive Permission & Question Modals

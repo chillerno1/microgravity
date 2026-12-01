@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <expected>
 #include <string>
 
@@ -11,8 +12,14 @@
 
 namespace microgravity {
 
+struct UiOptions {
+    bool start_swarm = false;
+    std::size_t max_workers = 4;
+};
+
 // Run one interactive terminal session. Owns the terminal until the user quits
 // and restores it before returning.
-std::expected<void, std::string> runInteractive(GravityApiConfig config, const SlashCommandRegistry& commands);
+std::expected<void, std::string> runInteractive(GravityApiConfig config, const SlashCommandRegistry& commands,
+                                                UiOptions options = {});
 
 }  // namespace microgravity

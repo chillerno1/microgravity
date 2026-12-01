@@ -22,6 +22,7 @@
 #include <future>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -41,6 +42,7 @@
 #include "json.h"
 #include "response-item.h"
 #include "slash-command.h"
+#include "swarm.h"
 #include "ui.h"
 
 namespace {
@@ -63,7 +65,9 @@ void printUsage(const std::string_view executable) {
               << "  " << executable << " show ID\n"
               << "  " << executable << " [OPTIONS] resume ID [PROMPT]\n"
               << "  " << executable << " [OPTIONS] serve [resume ID]\n"
+              << "  " << executable << " [OPTIONS] swarm [PROMPT]\n"
               << "  " << executable << " mcp-codemode [--cwd DIR] [--add-dir DIR]\n"
+              << "  " << executable << " mcp-swarm --socket PATH --member NAME\n"
               << "  " << executable << " [OPTIONS]\n"
               << "  " << executable << " [OPTIONS] PROMPT\n"
               << "\n"
@@ -73,6 +77,8 @@ void printUsage(const std::string_view executable) {
               << "  --mode MODE                    Select the execution mode\n"
               << "  --codemode MODE                Built-in Code Mode batch MCP (soft, strict, off)\n"
               << "  --no-codemode                  Disable built-in Code Mode (same as --codemode off)\n"
+              << "  --swarm                        Enable built-in Swarm coordinator MCP\n"
+              << "  --max-workers N                Maximum concurrent swarm workers (1-8, default 4)\n"
               << "  --yolo                         Auto-approve tool permission requests\n"
               << "  --dangerously-skip-permissions Forward --dangerously-skip-permissions to agy acp\n"
               << "  --sandbox                      Run agy acp with terminal sandbox enabled\n"
@@ -106,6 +112,8 @@ struct AgentRequest {
     bool yolo = false;
     bool dangerously_skip_permissions = false;
     bool sandbox = false;
+    bool swarm = false;
+    std::size_t max_workers = 4;
     bool serve = false;
     std::optional<std::string> resume_id;
     std::optional<std::string> prompt;
@@ -168,6 +176,18 @@ std::expected<void, std::string> parseAgentOptions(const std::span<char* const> 
             request.code_mode = microgravity::CodeMode::Off;
             request.code_mode_explicit = true;
             ++argument;
+        } else if (flag == "--swarm") {
+            request.swarm = true;
+            ++argument;
+        } else if (flag == "--max-workers") {
+            auto value = takeOptionValue(arguments, argument, flag, "a worker count (1-8)");
+            if (!value) return std::unexpected(value.error());
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(value->c_str(), &end, 10);
+            if (end == value->c_str() || *end != '\0' || parsed == 0 || parsed > 8) {
+                return std::unexpected("--max-workers must be an integer between 1 and 8");
+            }
+            request.max_workers = parsed;
         } else if (flag == "--auth-method") {
             auto value = takeOptionValue(arguments, argument, flag, "an auth method");
             if (!value) return std::unexpected(value.error());
@@ -207,6 +227,12 @@ std::expected<AgentRequest, std::string> parseAgentRequest(const std::span<char*
     auto options = parseAgentOptions(arguments, argument, request);
     if (!options) return std::unexpected(options.error());
 
+    if (argument < arguments.size() && std::string_view(arguments[argument]) == "swarm") {
+        request.swarm = true;
+        ++argument;
+        auto more_options = parseAgentOptions(arguments, argument, request);
+        if (!more_options) return std::unexpected(more_options.error());
+    }
     request.serve = argument < arguments.size() && std::string_view(arguments[argument]) == "serve";
     if (request.serve) ++argument;
     if (argument < arguments.size() && std::string_view(arguments[argument]) == "resume") {
@@ -498,22 +524,56 @@ microgravity::PermissionDecision promptPermissionOnTty(const microgravity::Permi
     return {.cancelled = true, .option_id = {}};
 }
 
-int runPrompt(microgravity::GravityApiConfig config, const std::string_view prompt) {
+int runPrompt(microgravity::GravityApiConfig config, const std::string_view prompt, const bool swarm_enabled,
+              const std::size_t max_workers) {
     config.permission_handler = promptPermissionOnTty;
+    std::mutex log_mutex;
+    std::unique_ptr<microgravity::SwarmManager> swarm;
+    if (swarm_enabled) {
+        auto started = microgravity::SwarmManager::start({
+            .base_config = config,
+            .max_workers = max_workers,
+            .on_worker_event =
+                [&log_mutex](const std::string_view worker_name, const microgravity::GravityEvent& event) {
+                    if (event.type == microgravity::GravityEventType::ToolStarted) {
+                        const std::lock_guard lock(log_mutex);
+                        std::cerr << "[swarm " << worker_name << " tool " << event.tool_name << "] " << event.text
+                                  << '\n';
+                    } else if (event.type == microgravity::GravityEventType::ToolFinished) {
+                        const std::lock_guard lock(log_mutex);
+                        std::cerr << "[swarm " << worker_name << " tool " << event.tool_name
+                                  << (event.succeeded ? " completed]" : " failed]") << '\n';
+                    } else if (event.type == microgravity::GravityEventType::Error) {
+                        const std::lock_guard lock(log_mutex);
+                        std::cerr << "[swarm " << worker_name << " error] " << event.text << '\n';
+                    }
+                },
+            .on_state_change = {},
+        });
+        if (!started) return fail("Could not start Swarm: " + started.error());
+        swarm = std::move(*started);
+        config.extra_mcp_servers.push_back(swarm->mcpServerConfigFor("coordinator"));
+        config.extra_system_prompt = swarm->coordinatorInstructions();
+    }
+
     bool received_text = false;
-    microgravity::GravityEventEmitter events([&received_text](const microgravity::GravityEvent& event) {
+    microgravity::GravityEventEmitter events([&received_text, &log_mutex](const microgravity::GravityEvent& event) {
         switch (event.type) {
             case microgravity::GravityEventType::TextDelta:
                 std::cout << event.text << std::flush;
                 received_text = true;
                 break;
-            case microgravity::GravityEventType::ToolStarted:
+            case microgravity::GravityEventType::ToolStarted: {
+                const std::lock_guard lock(log_mutex);
                 std::cerr << "\n[tool " << event.tool_name << "] " << event.text << '\n';
                 break;
-            case microgravity::GravityEventType::ToolFinished:
+            }
+            case microgravity::GravityEventType::ToolFinished: {
+                const std::lock_guard lock(log_mutex);
                 std::cerr << "[tool " << event.tool_name << (event.succeeded ? " completed]" : " failed]") << ' '
                           << event.text << '\n';
                 break;
+            }
             default: break;
         }
     });
@@ -524,6 +584,8 @@ int runPrompt(microgravity::GravityApiConfig config, const std::string_view prom
         const HeadlessInterrupts interrupts(agent);
         response = agent.sendUserMessage(prompt);
     }
+    agent.shutdown();
+    if (swarm) swarm->shutdown();
     int status = 0;
     if (!response) {
         status = fail("Agent failed: " + response.error());
@@ -679,7 +741,7 @@ private:
     bool closed_ = false;
 };
 
-int runServe(microgravity::GravityApiConfig config) {
+int runServe(microgravity::GravityApiConfig config, const bool swarm_enabled, const std::size_t max_workers) {
     std::mutex output;
     const auto write_raw = [&output](const std::string_view line) {
         const std::lock_guard lock(output);
@@ -688,6 +750,23 @@ int runServe(microgravity::GravityApiConfig config) {
     const auto print = [&write_raw](const microgravity::GravityEvent& event, const std::string_view id = {}) {
         write_raw(jsonEvent(event, id));
     };
+
+    std::unique_ptr<microgravity::SwarmManager> swarm;
+    if (swarm_enabled) {
+        auto started = microgravity::SwarmManager::start({
+            .base_config = config,
+            .max_workers = max_workers,
+            .on_worker_event = {},
+            .on_state_change = {},
+        });
+        if (!started) {
+            print({.type = microgravity::GravityEventType::Error, .text = "Could not start Swarm: " + started.error()});
+            return 1;
+        }
+        swarm = std::move(*started);
+        config.extra_mcp_servers.push_back(swarm->mcpServerConfigFor("coordinator"));
+        config.extra_system_prompt = swarm->coordinatorInstructions();
+    }
 
     ServePermissionBridge permissions;
     config.permission_handler = [&permissions, &write_raw](const microgravity::PermissionRequest& request,
@@ -777,6 +856,7 @@ int runServe(microgravity::GravityApiConfig config) {
     }
     permissions.close();
     agent.shutdown();
+    if (swarm) swarm->shutdown();
     return 0;
 }
 
@@ -844,11 +924,36 @@ int runMcpCodeMode(const std::span<char* const> arguments) {
     return microgravity::runCodeModeMcpServer(options, std::cin, std::cout);
 }
 
+int runMcpSwarm(const std::span<char* const> arguments) {
+    std::string socket_path;
+    std::string member;
+    for (std::size_t idx = 2; idx < arguments.size();) {
+        const std::string_view flag(arguments[idx]);
+        if (flag == "--socket") {
+            auto value = takeOptionValue(arguments, idx, flag, "a socket path");
+            if (!value) return fail(value.error());
+            socket_path = std::move(*value);
+        } else if (flag == "--member") {
+            auto value = takeOptionValue(arguments, idx, flag, "a member name");
+            if (!value) return fail(value.error());
+            member = std::move(*value);
+        } else {
+            return fail("Unknown mcp-swarm option: " + std::string(flag));
+        }
+    }
+    if (socket_path.empty()) return fail("mcp-swarm requires --socket PATH");
+    if (member.empty()) return fail("mcp-swarm requires --member NAME");
+    return microgravity::runSwarmMcpBridge(socket_path, member, std::cin, std::cout);
+}
+
 std::optional<int> runCommand(const std::span<char* const> arguments, const std::string_view executable) {
     if (arguments.size() <= 1) return std::nullopt;
     const std::string_view command(arguments[1]);
     if (command == "mcp-codemode") {
         return runMcpCodeMode(arguments);
+    }
+    if (command == "mcp-swarm") {
+        return runMcpSwarm(arguments);
     }
     if (command == "--help" || command == "-h") {
         printUsage(executable);
@@ -964,15 +1069,17 @@ int runAgent(const std::span<char* const> arguments, const std::string_view exec
     if (!config) return fail(config.error());
 
     if (request->serve) {
-        return runServe(std::move(*config));
+        return runServe(std::move(*config), request->swarm, request->max_workers);
     }
     if (const std::optional<std::string>& prompt = request->prompt) {
-        return runPrompt(std::move(*config), *prompt);
+        return runPrompt(std::move(*config), *prompt, request->swarm, request->max_workers);
     }
 
     auto commands = microgravity::makeBuiltinSlashCommands();
     if (!commands) return fail(commands.error());
-    auto result = microgravity::runInteractive(std::move(*config), *commands);
+    auto result = microgravity::runInteractive(
+        std::move(*config), *commands,
+        microgravity::UiOptions{.start_swarm = request->swarm, .max_workers = request->max_workers});
     if (!result) return fail(result.error());
     return 0;
 }

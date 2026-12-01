@@ -15,6 +15,7 @@
 
 #include "api.h"
 #include "codemode.h"
+#include "swarm.h"
 
 namespace {
 
@@ -219,6 +220,15 @@ public:
         if (!agent.reasoning_effort.empty()) text += "\nThinking effort: " + agent.reasoning_effort;
         if (!agent.mode.empty()) text += "\nMode: " + agent.mode;
         text += "\nCode Mode: " + std::string(microgravity::codeModeName(agent.code_mode));
+        if (snapshot.swarm) {
+            std::size_t active = 0;
+            for (const microgravity::SwarmWorkerSnapshot& worker : snapshot.swarm->workers) {
+                if (worker.state != microgravity::SwarmWorkerState::Killed) ++active;
+            }
+            text += "\nSwarm: active (" + snapshot.swarm->id + ", " + std::to_string(active) + " active / " +
+                    std::to_string(snapshot.swarm->workers.size()) + " worker(s), " +
+                    std::to_string(snapshot.swarm->board.size()) + " board msg(s))";
+        }
         text += "\nSaved turns: " + std::to_string(agent.saved_turns);
         if (agent.context_tokens > 0 || agent.context_limit_tokens > 0) {
             text += "\nContext: " + groupDigits(agent.context_tokens);
@@ -228,6 +238,139 @@ public:
             text += " tokens";
         }
         return {microgravity::ShowNotice{std::move(text)}};
+    }
+};
+
+microgravity::OpenPicker makeSwarmViewPicker(const microgravity::SwarmSnapshot& swarm,
+                                             const std::string_view active_view) {
+    microgravity::OpenPicker picker{.title = "Swarm (" + swarm.id + ")", .options = {}, .selected = 0};
+    picker.options.push_back({
+        .label = "coordinator",
+        .description = active_view == "coordinator" ? "Coordinator transcript (current)" : "Coordinator transcript",
+        .command = "/view coordinator",
+    });
+    if (active_view == "board") picker.selected = picker.options.size();
+    picker.options.push_back({
+        .label = "board",
+        .description =
+            std::to_string(swarm.board.size()) + " board message(s)" + (active_view == "board" ? " (current)" : ""),
+        .command = "/view board",
+    });
+    for (const microgravity::SwarmWorkerSnapshot& worker : swarm.workers) {
+        if (active_view == worker.name) picker.selected = picker.options.size();
+        std::string desc(microgravity::swarmWorkerStateName(worker.state));
+        if (!worker.branch.empty()) desc += " · " + worker.branch;
+        if (worker.merged) desc += " · merged";
+        if (!worker.current_tool.empty()) desc += " · " + worker.current_tool;
+        if (active_view == worker.name) desc += " (current)";
+        picker.options.push_back({
+            .label = worker.name,
+            .description = std::move(desc),
+            .command = "/view " + worker.name,
+        });
+    }
+    return picker;
+}
+
+class SwarmCommand final : public microgravity::SlashCommand {
+public:
+    [[nodiscard]] std::string_view name() const override { return "swarm"; }
+    [[nodiscard]] std::string_view description() const override {
+        return "Start Swarm mode or pick a worker/board view";
+    }
+    [[nodiscard]] std::string_view argumentHint() const override { return "[goal]"; }
+    [[nodiscard]] bool availableDuringTurn() const override { return true; }
+
+    [[nodiscard]] std::vector<CommandEffect> run(const std::string_view arguments,
+                                                 const CommandSnapshot& snapshot) const override {
+        if (arguments.empty() && snapshot.swarm) {
+            return {makeSwarmViewPicker(*snapshot.swarm, snapshot.active_view)};
+        }
+        return {microgravity::StartSwarm{.goal = std::string(arguments)}};
+    }
+};
+
+class BoardCommand final : public microgravity::SlashCommand {
+public:
+    [[nodiscard]] std::string_view name() const override { return "board"; }
+    [[nodiscard]] std::string_view description() const override { return "View the shared swarm message board"; }
+    [[nodiscard]] bool availableDuringTurn() const override { return true; }
+
+    [[nodiscard]] std::vector<CommandEffect> run(std::string_view /*arguments*/,
+                                                 const CommandSnapshot& snapshot) const override {
+        if (!snapshot.swarm) {
+            return {microgravity::ShowError{"Swarm is not active; run /swarm first"}};
+        }
+        return {microgravity::SelectSwarmView{.target = "board"}};
+    }
+};
+
+class ViewCommand final : public microgravity::SlashCommand {
+public:
+    [[nodiscard]] std::string_view name() const override { return "view"; }
+    [[nodiscard]] std::string_view description() const override {
+        return "Switch pane between coordinator, board, or a worker";
+    }
+    [[nodiscard]] std::string_view argumentHint() const override { return "[name]"; }
+    [[nodiscard]] bool availableDuringTurn() const override { return true; }
+
+    [[nodiscard]] std::vector<CommandEffect> run(const std::string_view arguments,
+                                                 const CommandSnapshot& snapshot) const override {
+        if (!snapshot.swarm) {
+            return {microgravity::ShowError{"Swarm is not active; run /swarm first"}};
+        }
+        if (arguments.empty()) {
+            return {makeSwarmViewPicker(*snapshot.swarm, snapshot.active_view)};
+        }
+        if (arguments == "coordinator" || arguments == "coord") {
+            return {microgravity::SelectSwarmView{.target = "coordinator"}};
+        }
+        if (arguments == "board") {
+            return {microgravity::SelectSwarmView{.target = "board"}};
+        }
+        const bool known = std::ranges::any_of(
+            snapshot.swarm->workers,
+            [arguments](const microgravity::SwarmWorkerSnapshot& worker) { return worker.name == arguments; });
+        if (!known) {
+            return {microgravity::ShowError{"Unknown swarm view '" + std::string(arguments) + "'"}};
+        }
+        return {microgravity::SelectSwarmView{.target = std::string(arguments)}};
+    }
+};
+
+class KillCommand final : public microgravity::SlashCommand {
+public:
+    [[nodiscard]] std::string_view name() const override { return "kill"; }
+    [[nodiscard]] std::string_view description() const override { return "Stop a swarm worker or all workers"; }
+    [[nodiscard]] std::string_view argumentHint() const override { return "[name|all]"; }
+    [[nodiscard]] bool availableDuringTurn() const override { return true; }
+
+    [[nodiscard]] std::vector<CommandEffect> run(const std::string_view arguments,
+                                                 const CommandSnapshot& snapshot) const override {
+        if (!snapshot.swarm) {
+            return {microgravity::ShowError{"Swarm is not active; run /swarm first"}};
+        }
+        if (!arguments.empty()) {
+            return {microgravity::KillSwarmWorker{.target = std::string(arguments)}};
+        }
+        microgravity::OpenPicker picker{.title = "Stop swarm worker", .options = {}, .selected = 0};
+        for (const microgravity::SwarmWorkerSnapshot& worker : snapshot.swarm->workers) {
+            if (worker.state == microgravity::SwarmWorkerState::Killed) continue;
+            picker.options.push_back({
+                .label = worker.name,
+                .description = std::string(microgravity::swarmWorkerStateName(worker.state)),
+                .command = "/kill " + worker.name,
+            });
+        }
+        if (picker.options.empty()) {
+            return {microgravity::ShowNotice{"No active swarm workers to stop"}};
+        }
+        picker.options.push_back({
+            .label = "all",
+            .description = "Stop all active workers",
+            .command = "/kill all",
+        });
+        return {std::move(picker)};
     }
 };
 
@@ -297,6 +440,10 @@ std::expected<SlashCommandRegistry, std::string> makeBuiltinSlashCommands() {
              std::shared_ptr<const SlashCommand>(std::make_shared<EffortCommand>()),
              std::shared_ptr<const SlashCommand>(std::make_shared<ModeCommand>()),
              std::shared_ptr<const SlashCommand>(std::make_shared<NewCommand>()),
+             std::shared_ptr<const SlashCommand>(std::make_shared<SwarmCommand>()),
+             std::shared_ptr<const SlashCommand>(std::make_shared<BoardCommand>()),
+             std::shared_ptr<const SlashCommand>(std::make_shared<ViewCommand>()),
+             std::shared_ptr<const SlashCommand>(std::make_shared<KillCommand>()),
              std::shared_ptr<const SlashCommand>(std::make_shared<StatusCommand>()),
              std::shared_ptr<const SlashCommand>(std::make_shared<QuitCommand>()),
          }) {
