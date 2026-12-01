@@ -1,0 +1,150 @@
+#!/bin/sh
+
+set -u
+
+script_dir=$(CDPATH='' cd "$(dirname "$0")" && pwd) || exit 1
+ROOT_DIR=$(CDPATH='' cd "$script_dir/.." && pwd) || exit 1
+TEST_DIR=$script_dir
+APP=$ROOT_DIR/build/microgravity
+MOCK_AGENT=$ROOT_DIR/tests/mock-acp-agent.rb
+RUBY=${RUBY:-ruby}
+
+if ! command -v "$RUBY" >/dev/null 2>&1; then
+    printf 'Ruby is required to run the test fixture: %s\n' "$RUBY" >&2
+    exit 1
+fi
+
+printf '%s\n' "building microgravity"
+(cd "$ROOT_DIR" && make all) || exit 1
+
+TEST_WORKDIR=${MICROGRAVITY_TEST_WORKDIR:-}
+own_workdir=0
+if [ -z "$TEST_WORKDIR" ]; then
+    tmpbase=${TMPDIR:-/tmp}
+    TEST_WORKDIR=$(mktemp -d "$tmpbase/microgravity-tests.XXXXXX") || exit 1
+    own_workdir=1
+else
+    mkdir -p "$TEST_WORKDIR" || exit 1
+    TEST_WORKDIR=$(mktemp -d "$TEST_WORKDIR/run.XXXXXX") || exit 1
+fi
+
+TEST_BIN_DIR=$TEST_WORKDIR/bin
+TEST_HOME=$TEST_WORKDIR/microgravity-home
+TEST_PROJECT=$TEST_WORKDIR/project
+mkdir -p "$TEST_BIN_DIR" "$TEST_HOME" "$TEST_PROJECT" || exit 1
+ln -s "$APP" "$TEST_BIN_DIR/microgravity" || exit 1
+
+tests_run=0
+tests_failed=0
+case_cwd=$ROOT_DIR
+
+cleanup() {
+    status=$?
+    if [ "${MICROGRAVITY_TEST_KEEP:-0}" = "1" ] || [ "$own_workdir" -ne 1 ]; then
+        printf 'kept test workdir: %s\n' "$TEST_WORKDIR"
+    else
+        rm -rf "$TEST_WORKDIR"
+    fi
+    exit "$status"
+}
+trap cleanup 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+print_indented_file() {
+    file=$1
+    while IFS= read -r line || [ -n "$line" ]; do
+        printf '  %s\n' "$line"
+    done < "$file"
+}
+
+report_difference() {
+    label=$1
+    expected=$2
+    actual=$3
+    printf '%s differs:\n' "$label"
+    if command -v diff >/dev/null 2>&1; then
+        diff -u "$expected" "$actual" || true
+    else
+        printf 'expected:\n'
+        print_indented_file "$expected"
+        printf 'actual:\n'
+        print_indented_file "$actual"
+    fi
+}
+
+# Expected stdout is read from stdin and expected stderr from fd 3.
+expect_process() {
+    desc=$1
+    expected_status=$2
+    shift 2
+    tests_run=$((tests_run + 1))
+    case_id=$(printf '%03d' "$tests_run")
+    expected_stdout=$TEST_WORKDIR/expected-stdout.$case_id
+    expected_stderr=$TEST_WORKDIR/expected-stderr.$case_id
+    actual_stdout=$TEST_WORKDIR/actual-stdout.$case_id
+    actual_stderr=$TEST_WORKDIR/actual-stderr.$case_id
+
+    cat > "$expected_stdout"
+    cat <&3 > "$expected_stderr"
+
+    printf '# %s\n' "$desc"
+    (cd "$case_cwd" && "$@") > "$actual_stdout" 2> "$actual_stderr"
+    actual_status=$?
+
+    failed=0
+    if [ "$actual_status" -ne "$expected_status" ]; then
+        printf 'exit status differs: expected %s, actual %s\n' "$expected_status" "$actual_status"
+        failed=1
+    fi
+    if ! cmp -s "$expected_stdout" "$actual_stdout"; then
+        report_difference stdout "$expected_stdout" "$actual_stdout"
+        failed=1
+    fi
+    if ! cmp -s "$expected_stderr" "$actual_stderr"; then
+        report_difference stderr "$expected_stderr" "$actual_stderr"
+        failed=1
+    fi
+
+    if [ "$failed" -eq 0 ]; then
+        printf 'ok %s - %s\n' "$case_id" "$desc"
+    else
+        tests_failed=$((tests_failed + 1))
+        printf 'not ok %s - %s\n' "$case_id" "$desc"
+    fi
+}
+
+# Run the real CLI backed by mock-acp-agent.rb over real stdio pipes.
+# Any mock assertion recorded to agent.errors overrides exit status.
+run_with_mock() {
+    scenario=$1
+    shift
+    mock_dir=$TEST_WORKDIR/mock-$tests_run
+    mkdir -p "$mock_dir" || return 1
+    MICROGRAVITY_ACP_COMMAND=$RUBY \
+        MICROGRAVITY_ACP_ARGS="$MOCK_AGENT $scenario $mock_dir" \
+        "$@"
+    app_status=$?
+    if [ -s "$mock_dir/agent.errors" ]; then
+        print_indented_file "$mock_dir/agent.errors" >&2
+        return 98
+    fi
+    return "$app_status"
+}
+
+if [ "$#" -eq 0 ]; then
+    set -- "$TEST_DIR"/[0-9][0-9][0-9]-*.sh
+fi
+
+for test_file in "$@"; do
+    if [ ! -f "$test_file" ]; then
+        printf 'missing test file: %s\n' "$test_file" >&2
+        exit 1
+    fi
+    # shellcheck source=/dev/null
+    . "$test_file"
+done
+
+printf '%s tests, %s failures\n' "$tests_run" "$tests_failed"
+[ "$tests_failed" -eq 0 ]
