@@ -60,5 +60,13 @@ Resumed: Remote follow up
 STDOUT
 STDERR
 
+expect_process "T4.6: options after resume ID are parsed as flags instead of prompt text" 0 \
+    run_with_mock permission-allow env MICROGRAVITY_HOME="$conv_home" \
+        PATH="$TEST_BIN_DIR:$PATH" \
+        microgravity resume "$conv_id" --yolo "Continue with approval" <<'STDOUT' 3<<'STDERR'
+Permission granted
+STDOUT
+STDERR
+
 # shellcheck disable=SC2034
 case_cwd=$ROOT_DIR

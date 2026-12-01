@@ -26,7 +26,7 @@ microgravity [OPTIONS] PROMPT
 - `show ID`: prints the saved user messages, tool calls, tool outputs, and assistant replies from a local conversation file.
 - `resume ID [PROMPT]`: resumes an Antigravity session via ACP `session/resume` (falling back to `session/load`). Restores the saved working directory and model when a local mirror exists, or resumes a remote-only Antigravity session ID directly.
 - `serve [resume ID]`: speaks newline-delimited JSON commands on stdin and events on stdout.
-- `swarm [PROMPT]`: shorthand for `--swarm`, starting MicroGravity with the built-in Swarm coordinator MCP server enabled (interactive TUI if `PROMPT` is omitted, headless one-shot if provided).
+- `swarm [PROMPT]`: shorthand for `--swarm`, starting MicroGravity with the built-in Swarm coordinator MCP server enabled. On an interactive TTY, opens the Swarm TUI (immediately running `PROMPT` if provided); pass `-p` / `--print` or redirect stdout for headless one-shot mode.
 - `mcp-codemode [--cwd DIR] [--add-dir DIR] [--max-ops N] [--timeout-ms N]`: runs MicroGravity's built-in Code Mode stdio MCP server exposing the batched `execute` tool (spawned automatically by ACP sessions, and also usable standalone).
 - `mcp-swarm --socket PATH --member NAME`: thin stdio MCP bridge connecting an ACP session to MicroGravity's in-process `SwarmManager` over its private `AF_UNIX` socket.
 

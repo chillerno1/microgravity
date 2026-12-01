@@ -128,11 +128,12 @@ run_swarm_ui() {
     mock_dir=$4
     suite_dir=$5
     app_bin=$6
+    ui_mode=$7
 
     env -u MICROGRAVITY_CODEMODE MICROGRAVITY_HOME="$home_dir" \
         MICROGRAVITY_ACP_COMMAND="$ruby_bin" \
         MICROGRAVITY_ACP_ARGS="$mock_script swarm-ui $mock_dir" \
-        "$ruby_bin" "$suite_dir/swarm-ui.rb" "$app_bin"
+        "$ruby_bin" "$suite_dir/swarm-ui.rb" "$app_bin" "$ui_mode"
     rc=$?
     if [ -s "$mock_dir/agent.errors" ]; then cat "$mock_dir/agent.errors" >&2; return 1; fi
     return "$rc"
@@ -142,6 +143,15 @@ sw_ui_home=$TEST_WORKDIR/swarm-ui-home
 sw_ui_mock=$TEST_WORKDIR/mock-swarm-ui
 mkdir -p "$sw_ui_home" "$sw_ui_mock" || exit 1
 expect_process "T14.5: interactive TUI renders Swarm strip, worker pane, board view, Alt+0..9, and /kill" 0 \
-    run_swarm_ui "$sw_ui_home" "$RUBY" "$MOCK_AGENT" "$sw_ui_mock" "$TEST_DIR" "$APP" <<'STDOUT' 3<<'STDERR'
+    run_swarm_ui "$sw_ui_home" "$RUBY" "$MOCK_AGENT" "$sw_ui_mock" "$TEST_DIR" "$APP" slash <<'STDOUT' 3<<'STDERR'
+STDOUT
+STDERR
+
+# T14.6: Running `microgravity swarm "<prompt>"` on a TTY opens the interactive Swarm TUI automatically.
+sw_cli_ui_home=$TEST_WORKDIR/swarm-cli-ui-home
+sw_cli_ui_mock=$TEST_WORKDIR/mock-swarm-cli-ui
+mkdir -p "$sw_cli_ui_home" "$sw_cli_ui_mock" || exit 1
+expect_process "T14.6: microgravity swarm PROMPT opens interactive Swarm TUI on a TTY" 0 \
+    run_swarm_ui "$sw_cli_ui_home" "$RUBY" "$MOCK_AGENT" "$sw_cli_ui_mock" "$TEST_DIR" "$APP" cli-prompt <<'STDOUT' 3<<'STDERR'
 STDOUT
 STDERR

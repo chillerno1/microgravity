@@ -9,9 +9,10 @@ require "io/console"
 require "pty"
 require "timeout"
 
-abort "usage: swarm-ui.rb APP" unless ARGV.length == 1
+abort "usage: swarm-ui.rb APP [slash|cli-prompt]" unless ARGV.length == 1 || ARGV.length == 2
 
 app = ARGV[0]
+mode = ARGV[1] || "slash"
 ENV["TERM"] = "xterm-256color" if ENV["TERM"].to_s.empty?
 
 def strip_ansi(str)
@@ -21,7 +22,9 @@ def strip_ansi(str)
      .gsub(/\x1b[=>]/, "")
 end
 
-PTY.spawn(app) do |reader, writer, pid|
+spawn_cmd = mode == "cli-prompt" ? [app, "swarm", "start worker"] : [app]
+
+PTY.spawn(*spawn_cmd) do |reader, writer, pid|
   writer.winsize = [26, 100]
   output = +""
   mutex = Mutex.new
@@ -47,9 +50,11 @@ PTY.spawn(app) do |reader, writer, pid|
     sleep 0.02 until mutex.synchronize { output.include?("\x1b[?2004h") }
   end
 
-  # Activate Swarm dynamically and send initial goal to coordinator.
-  writer.write("/swarm start worker\r")
-  writer.flush
+  if mode == "slash"
+    # Activate Swarm dynamically and send initial goal to coordinator.
+    writer.write("/swarm start worker\r")
+    writer.flush
+  end
 
   wait_for.call("coordinator reply") do |plain|
     plain.include?("Coordinator spawned alpha")

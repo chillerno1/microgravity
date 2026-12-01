@@ -2669,7 +2669,7 @@ std::expected<void, std::string> configureTerminal() {
 namespace microgravity {
 
 std::expected<void, std::string> runInteractive(GravityApiConfig config, const SlashCommandRegistry& commands,
-                                                const UiOptions options) {
+                                                const UiOptions& options) {
     PendingEvents pending;
     PendingPermission pending_permission;
     SwarmUiRuntime swarm_ui;
@@ -2713,6 +2713,15 @@ std::expected<void, std::string> runInteractive(GravityApiConfig config, const S
     const TerminalGuard terminal;
     auto configured = configureTerminal();
     if (!configured) return configured;
+
+    if (swarm_ui.manager) {
+        addMessage(state, EntryKind::Notice,
+                   "Swarm " + swarm_ui.manager->id() + " active (max " + std::to_string(swarm_ui.max_workers) +
+                       " workers). Use Alt+0..9, /board, or /swarm to switch views.");
+    }
+    if (options.initial_prompt && !options.initial_prompt->empty()) {
+        startTurnWithMessage(state, api, turn, *options.initial_prompt);
+    }
 
     std::string terminal_error;
     while (!state.quitting) {

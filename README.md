@@ -118,7 +118,8 @@ MicroGravity also includes a minimal native Swarm engine (`swarm.cpp`, `microgra
 - **Persistent board log**: every board message is appended to `$MICROGRAVITY_HOME/swarms/<id>/board.jsonl`.
 
 ```shell
-microgravity swarm "Split into 2 worktree workers to refactor parser and tests"
+microgravity swarm "Split into 2 worktree workers to refactor parser and tests"  # opens Swarm TUI on a TTY
+microgravity swarm -p "Run headless swarm summary"                              # headless one-shot mode
 microgravity --swarm --max-workers 3
 ```
 

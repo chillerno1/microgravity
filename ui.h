@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <expected>
+#include <optional>
 #include <string>
 
 #include "api.h"
@@ -15,11 +16,12 @@ namespace microgravity {
 struct UiOptions {
     bool start_swarm = false;
     std::size_t max_workers = 4;
+    std::optional<std::string> initial_prompt;
 };
 
 // Run one interactive terminal session. Owns the terminal until the user quits
 // and restores it before returning.
 std::expected<void, std::string> runInteractive(GravityApiConfig config, const SlashCommandRegistry& commands,
-                                                UiOptions options = {});
+                                                const UiOptions& options = {});
 
 }  // namespace microgravity

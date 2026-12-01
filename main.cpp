@@ -114,6 +114,7 @@ struct AgentRequest {
     bool sandbox = false;
     bool swarm = false;
     std::size_t max_workers = 4;
+    bool headless_prompt = false;
     bool serve = false;
     std::optional<std::string> resume_id;
     std::optional<std::string> prompt;
@@ -211,9 +212,12 @@ std::expected<void, std::string> parseAgentOptions(const std::span<char* const> 
             request.sandbox = true;
             ++argument;
         } else if (flag == "-p" || flag == "--print" || flag == "--prompt") {
-            // Convenience alias matching `agy -p`: treat remaining args as prompt.
+            // Convenience alias matching `agy -p`: treat remaining args as headless prompt.
+            request.headless_prompt = true;
             ++argument;
             break;
+        } else if (flag != "--" && flag.starts_with("--")) {
+            return std::unexpected("Unknown option: " + std::string(flag));
         } else {
             break;
         }
@@ -224,24 +228,46 @@ std::expected<void, std::string> parseAgentOptions(const std::span<char* const> 
 std::expected<AgentRequest, std::string> parseAgentRequest(const std::span<char* const> arguments) {
     AgentRequest request;
     std::size_t argument = 1;
-    auto options = parseAgentOptions(arguments, argument, request);
-    if (!options) return std::unexpected(options.error());
+    bool stopped_options = false;
 
-    if (argument < arguments.size() && std::string_view(arguments[argument]) == "swarm") {
-        request.swarm = true;
-        ++argument;
-        auto more_options = parseAgentOptions(arguments, argument, request);
-        if (!more_options) return std::unexpected(more_options.error());
-    }
-    request.serve = argument < arguments.size() && std::string_view(arguments[argument]) == "serve";
-    if (request.serve) ++argument;
-    if (argument < arguments.size() && std::string_view(arguments[argument]) == "resume") {
-        ++argument;
-        if (argument == arguments.size() || std::string_view(arguments[argument]).empty()) {
-            return std::unexpected("resume requires a conversation ID");
+    while (argument < arguments.size()) {
+        const std::size_t before = argument;
+        if (std::string_view(arguments[argument]) == "--") {
+            ++argument;
+            stopped_options = true;
+            break;
         }
-        request.resume_id = arguments[argument];
-        ++argument;
+        auto options = parseAgentOptions(arguments, argument, request);
+        if (!options) return std::unexpected(options.error());
+        if (request.headless_prompt) {
+            stopped_options = true;
+            break;
+        }
+        if (argument > before) continue;
+
+        const std::string_view token(arguments[argument]);
+        if (token == "swarm" && !request.swarm) {
+            request.swarm = true;
+            ++argument;
+        } else if (token == "serve" && !request.serve) {
+            request.serve = true;
+            ++argument;
+        } else if (token == "resume" && !request.resume_id) {
+            ++argument;
+            if (argument == arguments.size() || std::string_view(arguments[argument]).empty() ||
+                std::string_view(arguments[argument]).starts_with("--")) {
+                return std::unexpected("resume requires a conversation ID");
+            }
+            request.resume_id = arguments[argument];
+            ++argument;
+        } else {
+            break;
+        }
+    }
+
+    if (!stopped_options && argument < arguments.size()) {
+        auto trailing = parseAgentOptions(arguments, argument, request);
+        if (!trailing) return std::unexpected(trailing.error());
     }
 
     std::string prompt;
@@ -1071,15 +1097,20 @@ int runAgent(const std::span<char* const> arguments, const std::string_view exec
     if (request->serve) {
         return runServe(std::move(*config), request->swarm, request->max_workers);
     }
-    if (const std::optional<std::string>& prompt = request->prompt) {
+    const bool interactive_tty = ::isatty(STDIN_FILENO) != 0 && ::isatty(STDOUT_FILENO) != 0;
+    const bool interactive_swarm_prompt = request->swarm && interactive_tty && !request->headless_prompt;
+    if (const std::optional<std::string>& prompt = request->prompt; prompt && !interactive_swarm_prompt) {
         return runPrompt(std::move(*config), *prompt, request->swarm, request->max_workers);
     }
 
     auto commands = microgravity::makeBuiltinSlashCommands();
     if (!commands) return fail(commands.error());
-    auto result = microgravity::runInteractive(
-        std::move(*config), *commands,
-        microgravity::UiOptions{.start_swarm = request->swarm, .max_workers = request->max_workers});
+    auto result = microgravity::runInteractive(std::move(*config), *commands,
+                                               microgravity::UiOptions{
+                                                   .start_swarm = request->swarm,
+                                                   .max_workers = request->max_workers,
+                                                   .initial_prompt = std::move(request->prompt),
+                                               });
     if (!result) return fail(result.error());
     return 0;
 }
